@@ -64,7 +64,8 @@ def m_home(_a):
 
 
 def find_clones(root):
-    """Git clones under root, up to three levels down (e.g. root/github/org/repo)."""
+    """Git clones under root, up to three levels down (e.g. root/github/org/repo). A worktree (its .git is a
+    file, e.g. a task folder of them) is not a clone: it is skipped, so a repo isn't offered twice."""
     root = expand(root)
     out = []
 
@@ -77,9 +78,10 @@ def find_clones(root):
             p = os.path.join(d, n)
             if n.startswith(".") or n in ("node_modules", "vendor") or not os.path.isdir(p) or os.path.islink(p):
                 continue
-            if os.path.exists(os.path.join(p, ".git")):
+            g = os.path.join(p, ".git")
+            if os.path.isdir(g):
                 out.append({"name": n, "path": p})
-            elif depth < 3:
+            elif not os.path.exists(g) and depth < 3:
                 walk(p, depth + 1)
 
     walk(root, 1)
@@ -163,7 +165,7 @@ if not path:
     for root, dirs, _ in os.walk(os.path.expanduser(meta["repos_root"])):
         if root.count(os.sep) - os.path.expanduser(meta["repos_root"]).count(os.sep) >= 3: dirs[:] = []
         dirs[:] = [x for x in dirs if not x.startswith(".")]
-        if want in dirs and os.path.exists(os.path.join(root, want, ".git")): path = os.path.join(root, want); break
+        if want in dirs and os.path.isdir(os.path.join(root, want, ".git")): path = os.path.join(root, want); break
 if not path: sys.exit("no clone named %s under %s" % (want, meta["repos_root"]))
 name = os.path.basename(path.rstrip("/"))
 if any(r["name"] == name for r in meta["repos"]): sys.exit("%s is already in the task" % name)

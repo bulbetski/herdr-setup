@@ -95,6 +95,10 @@ const kb = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} МБ` : `${Math.m
 const ddmm = (ms) => { if (!ms) return ""; const d = new Date(ms); return `${two(d.getDate())}.${two(d.getMonth() + 1)}`; };
 
 // ---- small pieces shared by the list and the panels ----
+// Herdr's Input draws its placeholder in the field's own text color, as if typed. So fields are made without one
+// and ui() draws the hint itself, faint, while the field is empty.
+const HINTS = new Map();
+const hinted = (State, hint, o = {}) => { const st = State.new(o); HINTS.set(st, hint); return st; };
 function ui(t) {
   const stop = (_e, cx) => cx.stop_propagation();
   // primary: filled, the one main action; plain: outlined; on: a selected toggle.
@@ -111,11 +115,17 @@ function ui(t) {
   const section = (title, hint) => h_flex().pt(16).pb(6).gap(8).items_baseline()
     .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(title))
     .when(Boolean(hint), (x) => x.child(div().text_size(11.5).text_color(t.dim).child(hint)));
+  // A one-line field: its faint hint (see hinted) shows while it is empty.
+  const line = (st, size) => div().relative().flex_1().min_w(0).h_full()
+    .when(!st.value(), (x) => x.child(h_flex().absolute().top(0).bottom(0).left(0).right(0).items_center()
+      .child(div().min_w(0).truncate().text_size(size).text_color(t.dim).child(HINTS.get(st) ?? ""))))
+    .child(Input.new(st).size_full().text_size(size).text_color(t.foreground));
   const field = (st, h = 32) => h_flex().h(h).px(10).items_center().rounded(7).border_1().border_color(t.border).bg(t.background)
-    .child(Input.new(st).flex_1().h_full().text_size(12.5).text_color(t.foreground));
-  const area = (id, st) => div().id(id).rounded(7).border_1().border_color(t.border).bg(t.background).p(8).cursor_text()
+    .child(line(st, 12.5));
+  const area = (id, st) => div().id(id).relative().rounded(7).border_1().border_color(t.border).bg(t.background).p(8).cursor_text()
+    .when(!st.value(), (x) => x.child(div().absolute().top(8).left(8).right(8).text_size(12.5).line_height(1.45).text_color(t.dim).child(HINTS.get(st) ?? "")))
     .on_mouse_down("left", stop).child(Textarea.new(st).w_full().text_size(12.5).text_color(t.foreground));
-  return { stop, btn, seg, section, field, area };
+  return { stop, btn, seg, section, line, field, area };
 }
 
 // Agent and model of one role (or of a new chat): Claude / Codex, then the model behind a small menu.
@@ -134,21 +144,21 @@ class Launch {
   constructor(owner, ns, issue, cx) {
     this.o = owner; this.ns = ns; this.issue = issue; // issue: a board row, or null for a task of our own
     const known = issue ? owner.issues[issue.key] : null;
-    this.key = InputState.new({ placeholder: "Номер, если есть: PROJ-123" });
-    this.title = InputState.new({ placeholder: "Что сделать, коротко" });
+    this.key = hinted(InputState, "Номер, если есть: PROJ-123");
+    this.title = hinted(InputState, "Что сделать, коротко");
     this.title.on("change", (_e, cx) => cx.notify()); this.key.on("change", (_e, cx) => cx.notify());
     // The prompt: what the agents are to do, in my words. For an issue the YouTrack description goes along anyway.
-    this.desc = TextareaState.new({ placeholder: issue ? "Что сделать, своими словами, как промпт агенту. Можно оставить пустым: описание из YouTrack уйдёт и так."
-      : "Что сделать и зачем, как промпт агенту", rows: 7 });
+    this.desc = hinted(TextareaState, issue ? "Что сделать, своими словами, как промпт агенту. Можно оставить пустым: описание из YouTrack уйдёт и так."
+      : "Что сделать и зачем, как промпт агенту", { rows: 7 });
     this.desc.on("change", (_e, cx) => cx.notify());
-    this.fileQ = InputState.new({ placeholder: "Найти файл или папку в репозиториях…  (Enter: добавить путь как есть)" });
+    this.fileQ = hinted(InputState, "Найти файл или папку в репозиториях…  (Enter: добавить путь как есть)");
     this.fileQ.on("change", (_e, cx) => cx.notify());
     this.fileQ.on("submit", (_e, cx) => { const v = this.fileQ.value().trim(); if (v.startsWith("/") || v.startsWith("~")) { this.addFile(v); this.fileQ.set_value(""); } cx.notify(); });
     this.clones = cached(`repos:${ns}`)?.data ?? null; this.picked = new Set(); this.guess = new Set();
     this.files = []; this.index = null;
     this.withComments = true;  // a YouTrack issue's comments go to the agents (TASK.md)
     this.skip = new Set();     // its attachments left out (by id); all of them go by default
-    this.preset = owner.presets?.default ?? "solo"; this.team = {}; this.syncTeam();
+    this.preset = "solo"; this.team = {}; this.syncTeam();  // one agent; only its harness and model are picked
     this.error = null; this.busy = false;
     if (known) this.useIssue(known);
     (issue ? this.desc : this.title).focus();
@@ -219,8 +229,6 @@ class Launch {
 
   render(t, u) {
     const models = this.o.presets?.models ?? {};
-    const presets = Object.entries(this.o.presets?.presets ?? {});
-    const p = this.o.presets?.presets?.[this.preset];
     const clones = this.clones ?? [];
     const full = this.issue ? this.o.issues[this.issue.key] : null;
     const nFiles = full?.attachments?.length ?? 0, nComments = full?.comments?.length ?? 0;
@@ -251,7 +259,7 @@ class Launch {
       ...(this.issue && nComments ? [["Комментарии", this.withComments ? `${nComments}, в TASK.md` : "не передаются"]] : []),
       ["Материалы", [...this.files.map((f) => f.split("/").slice(-2).join("/")), ...(docs ? ["страницы документации из docs"] : [])].join(", ") || "нет"],
       ["Репозитории", this.picked.size ? `${[...this.picked].join(", ")}; ${branchFor(key, title)}` : "агент выберет сам"],
-      ["Команда", Object.entries(this.team).map(([r, sp]) => `${ROLE[r] ?? r}: ${sp.agent === "claude" ? "Claude" : "Codex"}${sp.model ? ` ${sp.model}` : ""}`).join(", ")],
+      ["Агент", Object.values(this.team).map((sp) => `${sp.agent === "claude" ? "Claude" : "Codex"}${sp.model ? ` ${sp.model}` : ""}`).join(", ")],
       ["Правила", `работать в worktree задачи, ${key ? "коммиты с ключом" : "ветку и сообщения коммитов агент придумает сам"}, не пушить и не открывать MR, вести «План и статус» в TASK.md`],
     ];
     const form = v_flex().id("tk-launch").flex_1().min_h(0).overflow_y_scrollbar().px(18).pb(18)
@@ -269,11 +277,8 @@ class Launch {
       .child(h_flex().flex_wrap().gap(6).children(clones.map(repoChip))
         .when(!this.clones && !this.error, (x) => x.child(div().text_size(11.5).text_color(t.dim).child("Ищу клоны…"))))
       .child(div().pt(8).text_size(11.5).text_color(t.dim).child(`${this.guess.size ? "• назван в тексте задачи. " : ""}${key ? `В${branchFor(key, title).slice(1)} от main` : "Ветку от main агент назовёт сам"}, у каждого репозитория своя копия (worktree) в папке задачи.`))
-      .child(u.section("Команда", p?.about))
-      .child(h_flex().child(u.seg("tk-preset", presets.map(([n, x]) => [n, x.label ?? n]), this.preset, (v) => { this.preset = v; this.syncTeam(); })))
-      .child(v_flex().pt(10).gap(10).children(Object.entries(this.team).map(([r, s]) => h_flex().gap(12).items_start()
-        .child(div().w(100).flex_none().pt(5).text_size(12.5).text_color(t.muted).child(ROLE[r] ?? r))
-        .child(agentPicker(this.o, `tk-role-${r}`, s, models, u, t)))))
+      .child(u.section("Агент"))
+      .child(agentPicker(this.o, "tk-role-impl", this.team.impl, models, u, t))
       .child(u.section("Материалы для агентов", "прочитают, но не изменят"))
       .when(Boolean(this.issue) && nFiles > 0, (x) => x.child(v_flex().pb(8)
         .child(h_flex().gap(8).items_center().pb(2)
@@ -322,10 +327,11 @@ export default class Tasks extends View {
     OPEN_WITH = this.presets?.open_with ?? [];
     this.ns = store("ns", this.nsList()[0]?.[0] ?? "");
     this.mine = store("mine", "1") === "1";
-    this.query = InputState.new({ placeholder: "Поиск по ключу, названию, людям" });
+    this.query = hinted(InputState, "Поиск по ключу, названию, людям");
     this.showDone = false;     // finished statuses (youtrack.done) are hidden until asked
     this.query.on("change", (_e, cx) => cx.notify());
-    this.chatMsg = InputState.new({ placeholder: "О чём чат (необязательно), Enter: открыть" });
+    this.chatMsg = hinted(InputState, "О чём чат (необязательно), Enter: открыть");
+    this.chatMsg.on("change", (_e, cx) => cx.notify());
     this.chatMsg.on("submit", (_e, cx) => { const m = this.taskOf(this.sel); if (m) this.newChat(m, cx); });
     this.chatSpec = { agent: "claude", model: "" };
     this.issues = {}; this.sessions = {}; this.files = {};
@@ -490,7 +496,7 @@ export default class Tasks extends View {
         .child(u.seg("who", [["mine", "Мои"], ["all", "Все"]], this.mine ? "mine" : "all", (v) => { this.mine = v === "mine"; keep("mine", this.mine ? "1" : "0"); }))
         .child(div().w(8))
         .child(h_flex().w(260).h(26).px(8).gap(6).items_center().rounded(6).border_1().border_color(t.border).bg(t.background)
-          .child(div().text_size(12).text_color(t.dim).child("⌕")).child(Input.new(this.query).flex_1().h_full().text_size(12).text_color(t.foreground))))
+          .child(div().text_size(12).text_color(t.dim).child("⌕")).child(u.line(this.query, 12))))
       .child(div().flex_1())
       .child(div().text_size(11.5).text_color(t.dim).child(status))
       .child(u.btn("refresh", "↻", (cx) => this.load(cx), { tooltip: "Обновить доску и задачи" }))
