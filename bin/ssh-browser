@@ -6,7 +6,7 @@
 #   ssh-browser [url...]     open the profile (or hand it the URLs); raise the tunnel if it is down
 #   ssh-browser --tunnel     only raise the tunnel if it is down
 #   ssh-browser --reconnect  close the tunnel and raise it again (it is up, but the private sites don't answer)
-#   ssh-browser --status     print off | down | nocorp | up; closes a tunnel left after Cmd+Q
+#   ssh-browser --status     print off (not running or no windows) | down | nocorp | up; closes a tunnel left after Cmd+Q
 #   ssh-browser --label      print the name the status bar shows
 #   ssh-browser --host       print SSH_HOST (the status bar shows the state under that machine)
 #
@@ -46,6 +46,18 @@ pac="function FindProxyForURL(url, host) {
 pac_url="data:application/x-ns-proxy-autoconfig;base64,$(printf %s "$pac" | base64 | tr -d '\n')"
 
 running() { pgrep -qf -- "--user-data-dir=$profile"; }
+# Chrome on macOS keeps running after its last window is closed, so count its real windows
+# (layer 0, taller than a tab strip; minimized and other-Space windows count too). Unknown counts as open.
+has_window() {
+  local pids n
+  pids=$(pgrep -f -- "--user-data-dir=$profile" | paste -sd, -)
+  [ -n "$pids" ] || return 1
+  n=$(osascript -l JavaScript -e "ObjC.import('CoreGraphics'); const p = [$pids];
+    ObjC.deepUnwrap(ObjC.castRefToObject(\$.CGWindowListCopyWindowInfo(\$.kCGWindowListOptionAll | \$.kCGWindowListExcludeDesktopElements, 0)))
+      .filter((w) => p.includes(w.kCGWindowOwnerPID) && w.kCGWindowLayer === 0 && w.kCGWindowBounds.Height > 100).length" 2>/dev/null) || return 0
+  case "$n" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$n" -gt 0 ]
+}
 tunnel_alive() { ssh -S "$ctl" -O check "$SSH_HOST" 2>/dev/null; }
 tunnel_close() { ssh -S "$ctl" -O exit "$SSH_HOST" >/dev/null 2>&1 || true; }
 
@@ -69,6 +81,8 @@ case "${1:-}" in
     if ! running; then
       # Older than a minute, so a tunnel raised for a Chrome that is still starting is left alone.
       [ -n "$(find "$ctl" -mmin +1 2>/dev/null)" ] && tunnel_alive && tunnel_close
+      echo off
+    elif ! has_window; then
       echo off
     elif ! tunnel_alive; then
       echo down
