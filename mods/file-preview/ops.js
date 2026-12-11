@@ -53,6 +53,11 @@ const FRESH = 'case "$1" in "$2"/*) ;; *) exit 1;; esac; rm -rf -- "$2" && mkdir
 /** A new empty folder `dir` inside `cache` on this computer; what was in `cache` is removed. */
 export const fresh = (dir, cache) => run(FRESH, [dir, cache], null);
 
+// $1 folder: removes what in it was made more than a day ago.
+const DROP_OLD = '[ -d "$1" ] || exit 0; find "$1" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} +';
+/** Removes the entries of `dir` on this computer older than a day. */
+export const dropOld = (dir) => run(DROP_OLD, [dir], null);
+
 // $1 path: to the Trash like TRASH, printing where it went, for undo: the file in ~/.Trash (macOS),
 // or the trash:// URI (Linux; the entry for that path that wasn't there before).
 const TRASH1 = 'p=$1; if [ "$(uname)" = Darwin ] && [ -x /usr/bin/trash ]; then ' +

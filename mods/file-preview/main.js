@@ -3,7 +3,7 @@
 // It follows the focused terminal (local or remote space) and reloads what it shows when it changes.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, h_resizable, resizable_panel, Editor, EditorState, TextView, Scrollbar, v_virtual_list, VirtualListScrollHandle, InputState, Input, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, exec, watchFolder, theme, settings, props, closeOverlay, openOverlay, nextCommand, home, window, run, shared, setShared, notify, readTextFile, writeTextFile } from "herdr";
+import { spaces, panes, focused, exec, watchFolder, theme, settings, props, closeOverlay, openOverlay, nextCommand, home, checking, window, run, shared, setShared, notify, readTextFile, writeTextFile } from "herdr";
 import { Tree, parent, PER_FOLDER, TOTAL } from "./tree.js";
 import { readSource, stamp, LIMIT } from "./source.js";
 import { segment } from "./markdown.js";
@@ -143,6 +143,7 @@ function ago(at) {
 }
 
 const tilde = (p) => { const h = home(); return p && (p === h || p.startsWith(h + "/")) ? "~" + p.slice(h.length) : p ?? ""; };
+const clipDir = () => `${home()}/Library/Caches/herdr-explorer/clip`;   // remote files fetched for ⌘C
 const mb = (n) => n < 1e6 ? `${Math.max(1, Math.round(n / 1e3))} KB` : `${(n / 1e6).toFixed(n < 1e8 ? 1 : 0)} MB`;
 const plural = (n, w) => `${n.toLocaleString("en-US")} ${w}${n === 1 ? "" : "s"}`;
 
@@ -266,6 +267,8 @@ export default class FilePreview extends View {
     // Edits are written as you type: a tick compares the editor with what the file holds, and writes a
     // text that stayed the same for one tick (no Save, no change events to rely on).
     if (this.mode === "tab" || this.mode === "popup") cx.timer.every(600, (cx) => this.autosave(cx));
+    // Files fetched for ⌘C that no later ⌘C replaced go after a day: now and every hour.
+    if (this.canEdit && !checking()) { ops.dropOld(clipDir()); cx.timer.every(3600000, () => ops.dropOld(clipDir())); }
     this.undo = [];         // ⌘Z: [{ label, steps: [{ kind: "trash" | "move" | "restore", ... }] }], newest last
     // Menu actions run here, in a task that lives as long as the copy: a task spawned from render
     // ends with it, and an action awaiting a file operation there was cancelled half way.
@@ -1750,7 +1753,7 @@ export default class FilePreview extends View {
     cx?.spawn(async (cx) => {
       if (!fetch) { clip.pb = mode === "copy" && !clip.on ? await ops.pbWriteFiles([clip.abs]) : (await ops.pbRead())?.n ?? null; return; }
       clip.pb = (await ops.pbRead())?.n ?? null;
-      const dir = `${home()}/Library/Caches/herdr-explorer/clip`, local = `${dir}/${Date.now()}/${clip.name}`;
+      const dir = clipDir(), local = `${dir}/${Date.now()}/${clip.name}`;
       let r = await ops.fresh(ops.dirname(local), dir);
       if (r.ok) r = await ops.transfer({ path: clip.abs, on: clip.on }, { path: local, on: null }, this.progress(`Copying ${clip.name} to this Mac`, cx, () => this.clip === clip));
       if (this.clip !== clip) return;   // copied something else meanwhile
