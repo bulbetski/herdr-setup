@@ -1,7 +1,7 @@
 // File operations of the tree (new, rename, move, copy, trash, upload), run with one small POSIX
 // script on the machine that holds the files, here or remote. Nothing overwrites: an existing
 // target is refused (exit 4) and the caller asks, or picks a free "name copy" name.
-import { exec, hc } from "herdr";
+import { exec, hc, writeTextFile } from "herdr";
 
 const EXISTS = 4;
 
@@ -129,26 +129,79 @@ export async function existing(paths, on) {
   return r.ok ? r.out.split("\0").filter(Boolean) : [];
 }
 
-/** ssh target of an added machine (hc machine ls), for scp. */
-async function target(machine) {
+/** An added machine (hc machine ls): { target, via }, for scp. */
+async function machineOf(name) {
   const r = await hc(["machine", "ls", "--json"]).catch(() => null);
-  try { return (JSON.parse(r.stdout).machines ?? []).find((m) => m.name === machine)?.target ?? machine; }
-  catch { return machine; }
+  try { const m = (JSON.parse(r.stdout).machines ?? []).find((x) => x.name === name); return { target: m?.target ?? name, via: Boolean(m?.via) }; }
+  catch { return { target: name, via: false }; }
+}
+
+// $1 path: "d" for a folder, else the file's size in bytes (POSIX ls, symlinks followed).
+const SIZE = '[ -d "$1" ] && { echo d; exit 0; }; ls -lnL -- "$1" | awk \'{ print $5 }\'';
+// $1 path: waits half a second, then prints its size (0 while it isn't there).
+const SIZE_LATER = 'sleep 0.5; [ -e "$1" ] && ls -ln -- "$1" | awk \'{ print $5 }\' || echo 0';
+// $1 path, $2 first 64 KiB block, $3 blocks: that part of the file as one line of base64.
+const READ_B64 = 'dd if="$1" bs=65536 skip="$2" count="$3" 2>/dev/null | base64 | tr -d "\\n"';
+// $1 base64 file, $2 target: appends the decoded bytes, removes the base64 file.
+const APPEND_B64 = '{ base64 -d < "$1" 2>/dev/null || base64 -D < "$1"; } >> "$2" && rm -f -- "$1"';
+const BLOCKS = 11;   // 704 KiB per call: its base64 stays under writeTextFile's 1 MiB
+
+/** A file's size on its machine: a number, "d" for a folder, null when unknown. */
+async function sizeOf(path, on) {
+  const r = await run(SIZE, [path], on);
+  const v = r.ok ? r.out.trim() : "";
+  return v === "d" ? "d" : /^\d+$/.test(v) ? Number(v) : null;
+}
+
+/**
+ * A remote file to this computer through herdr-core itself (exec on that machine), in base64
+ * pieces: works for any machine hc reaches (password logins, --via), where scp may not.
+ */
+async function pull(from, to, size, progress) {
+  const tmp = `${dirname(to)}/.${basename(to)}.herdr-part`;
+  let r = await run(': > "$1"', [to], null);
+  for (let block = 0, done = 0; r.ok && done < size; block += BLOCKS) {
+    let piece;
+    try { piece = await exec("sh", ["-c", READ_B64, "fp", from.path, String(block), String(BLOCKS)], { on: from.on, timeout: 120000 }); }
+    catch (e) { r = { ok: false, error: `Cannot reach ${from.on}: ${String(e.message ?? e)}` }; break; }
+    if (piece.code !== 0 || !piece.stdout) { r = { ok: false, error: (piece.stderr || "Couldn't read the file").trim() }; break; }
+    try { await writeTextFile(tmp, piece.stdout, null); } catch (e) { r = { ok: false, error: String(e.message ?? e) }; break; }
+    r = await run(APPEND_B64, [tmp, to], null);
+    done = Math.min(size, done + BLOCKS * 65536);
+    progress?.(done, size);
+  }
+  if (!r.ok) await run('rm -f -- "$1" "$2"', [to, tmp], null);
+  return r.ok ? { ok: true } : r;
 }
 
 /**
  * Copies between this computer and a remote machine with scp (-r, times kept). from / to: { path, on }.
- * The caller has picked a free target name, so nothing is overwritten.
+ * The caller has picked a free target name, so nothing is overwritten. A remote file coming here
+ * reports progress(done, total) in bytes, and when scp can't get there (no key, a --via machine)
+ * comes through herdr-core instead.
  */
-export async function transfer(from, to) {
+export async function transfer(from, to, progress = null) {
   if (from.on && to.on) return { ok: false, error: "Copying between two remote machines isn't supported" };
-  const remote = from.on ?? to.on, host = await target(remote);
-  const src = from.on ? `${host}:${from.path}` : from.path;
-  const dst = to.on ? `${host}:${to.path}` : to.path;
-  let r;
+  const remote = from.on ?? to.on, m = await machineOf(remote);
+  const size = from.on ? await sizeOf(from.path, from.on) : null, file = typeof size === "number";
+  if (file) progress?.(0, size);
+  if (m.via && file) return pull(from, to, size, progress);
+  const src = from.on ? `${m.target}:${from.path}` : from.path;
+  const dst = to.on ? `${m.target}:${to.path}` : to.path;
+  let r, finished = false;
+  // While scp writes the file here, its size there is the progress.
+  const watch = file && progress ? (async () => {
+    while (!finished) {
+      const w = await exec("sh", ["-c", SIZE_LATER, "fp", to.path]).catch(() => null);
+      if (!finished && w?.code === 0 && /^\d+$/.test(w.stdout.trim())) progress(Math.min(size, Number(w.stdout.trim())), size);
+    }
+  })() : null;
   // -s: the SFTP protocol, which takes remote paths as they are (no remote shell, so no quoting).
   try { r = await exec("scp", ["-s", "-rpq", "-o", "BatchMode=yes", "--", src, dst], { timeout: 600000 }); }
-  catch (e) { return { ok: false, error: String(e.message ?? e) }; }
-  return r.code === 0 ? { ok: true } : { ok: false, error: (r.stderr || `scp failed (${r.code})`).trim().split("\n").slice(-3).join("\n") };
+  catch (e) { r = { code: -1, stderr: String(e.message ?? e) }; }
+  finished = true;
+  await watch;
+  if (r.code === 0) { if (file) progress?.(size, size); return { ok: true }; }
+  if (file) { await run('rm -f -- "$1"', [to.path], null); return pull(from, to, size, progress); }
+  return { ok: false, error: (r.stderr || `scp failed (${r.code})`).trim().split("\n").slice(-3).join("\n") };
 }
-

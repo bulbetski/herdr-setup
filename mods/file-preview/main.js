@@ -143,6 +143,7 @@ function ago(at) {
 }
 
 const tilde = (p) => { const h = home(); return p && (p === h || p.startsWith(h + "/")) ? "~" + p.slice(h.length) : p ?? ""; };
+const mb = (n) => n < 1e6 ? `${Math.max(1, Math.round(n / 1e3))} KB` : `${(n / 1e6).toFixed(n < 1e8 ? 1 : 0)} MB`;
 const plural = (n, w) => `${n.toLocaleString("en-US")} ${w}${n === 1 ? "" : "s"}`;
 
 // File operations: the tree's context menu (a popup copy of this mod, mode "menu") sends the
@@ -1739,8 +1740,8 @@ export default class FilePreview extends View {
   /**
    * ⌘C / ⌘X. A copied file of this computer also goes on the macOS clipboard, so Finder can paste
    * it; the clipboard's change count then tells ⌘V whether something was copied elsewhere since.
-   * A copied file (not a folder) of a remote machine is first fetched with scp into a cache folder
-   * on this computer, and that copy goes on the clipboard.
+   * A copied file (not a folder) of a remote machine is first fetched into a cache folder on this
+   * computer (the bar shows how far), and that copy goes on the clipboard.
    */
   setClip(mode, rel, cx) {
     const clip = this.clip = { mode, abs: this.tree.abs(rel), on: this.ctx.on ?? null, name: rel.split("/").pop(), pb: null };
@@ -1751,7 +1752,7 @@ export default class FilePreview extends View {
       clip.pb = (await ops.pbRead())?.n ?? null;
       const dir = `${home()}/Library/Caches/herdr-explorer/clip`, local = `${dir}/${Date.now()}/${clip.name}`;
       let r = await ops.fresh(ops.dirname(local), dir);
-      if (r.ok) r = await ops.transfer({ path: clip.abs, on: clip.on }, { path: local, on: null });
+      if (r.ok) r = await ops.transfer({ path: clip.abs, on: clip.on }, { path: local, on: null }, this.progress(`Copying ${clip.name} to this Mac`, cx, () => this.clip === clip));
       if (this.clip !== clip) return;   // copied something else meanwhile
       if (!r.ok) { this.say(`Couldn't copy ${clip.name} to this Mac: ${r.error}`, "error"); cx.notify(); return; }
       const n = await ops.pbWriteFiles([local]);
@@ -1775,11 +1776,20 @@ export default class FilePreview extends View {
     cx?.spawn(async (cx) => {
       const dir = home() + "/Downloads";
       const free = await ops.freeName(dir, name, null);
-      const r = free ? await ops.transfer({ path: abs, on }, { path: `${dir}/${free}`, on: null }) : { ok: false, error: "No free name in ~/Downloads" };
+      const r = free ? await ops.transfer({ path: abs, on }, { path: `${dir}/${free}`, on: null }, this.progress(`Downloading ${name}`, cx)) : { ok: false, error: "No free name in ~/Downloads" };
       this.downloading.delete(abs);
       this.say(r.ok ? `Downloaded ${name} to ~/Downloads${free !== name ? ` as ${free}` : ""}` : `Couldn't download ${name}: ${r.error}`, r.ok ? "info" : "error");
       cx.notify();
     });
+  }
+
+  /** A transfer's progress(done, total) callback: "<what>… 42% (12.3 MB of 29.0 MB)" in the bar while `live()`. */
+  progress(what, cx, live = () => true) {
+    return (done, total) => {
+      if (!live()) return;
+      this.note = `${what}… ${total ? Math.floor((done / total) * 100) : 100}% (${mb(done)} of ${mb(total)})`;
+      cx.notify();
+    };
   }
 
   /** The download button: a remote row's or the shown remote file's. */
@@ -1942,7 +1952,7 @@ export default class FilePreview extends View {
       else if (sameMachine) r = c.mode === "cut" ? await ops.move(c.abs, dst, on) : await ops.copy(c.abs, dst, on);
       let gone = null;
       if (!sameMachine && name) {
-        r = await ops.transfer({ path: c.abs, on: c.on }, { path: dst, on });
+        r = await ops.transfer({ path: c.abs, on: c.on }, { path: dst, on }, this.progress(`${c.mode === "cut" ? "Moving" : "Copying"} ${c.name}`, cx));
         if (r.ok && c.mode === "cut") { gone = await ops.trashOne(c.abs, c.on); if (!gone.ok) r = { ok: false, error: `Copied, but the original stayed: ${gone.error}` }; }
       }
       if (!r.ok) { this.say(r.exists ? `${c.name} already exists in ${folder || "the root"}` : `Paste failed: ${r.error}`, "error"); cx.notify(); return; }
