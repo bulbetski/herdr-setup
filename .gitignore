@@ -14,6 +14,9 @@ jsconfig.json
 /mods/peek/
 /mods/picker/
 /mods/prompt/
+/mods/sheet-pane/
+/mods/sheet-side/
+/mods/sheet-tabs/
 /mods/spaces/
 /mods/tabs/
 /mods/terminals-bar/
@@ -52,3 +55,4 @@ jsconfig.json
 /mods/redline/
 /mods/worklog/
 /herdr-shot.png
+__pycache__/
