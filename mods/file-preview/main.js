@@ -1739,12 +1739,26 @@ export default class FilePreview extends View {
   /**
    * ⌘C / ⌘X. A copied file of this computer also goes on the macOS clipboard, so Finder can paste
    * it; the clipboard's change count then tells ⌘V whether something was copied elsewhere since.
+   * A copied file (not a folder) of a remote machine is first fetched with scp into a cache folder
+   * on this computer, and that copy goes on the clipboard.
    */
   setClip(mode, rel, cx) {
     const clip = this.clip = { mode, abs: this.tree.abs(rel), on: this.ctx.on ?? null, name: rel.split("/").pop(), pb: null };
-    this.say(`${mode === "cut" ? "Cut" : "Copied"} ${clip.name}. Paste with ⌘V on a folder`);
-    cx?.spawn(async () => {
-      clip.pb = mode === "copy" && !clip.on ? await ops.pbWriteFiles([clip.abs]) : (await ops.pbRead())?.n ?? null;
+    const fetch = mode === "copy" && clip.on && !this.isDir(rel);
+    this.say(fetch ? `Copying ${clip.name} to this Mac…` : `${mode === "cut" ? "Cut" : "Copied"} ${clip.name}. Paste with ⌘V on a folder`);
+    cx?.spawn(async (cx) => {
+      if (!fetch) { clip.pb = mode === "copy" && !clip.on ? await ops.pbWriteFiles([clip.abs]) : (await ops.pbRead())?.n ?? null; return; }
+      clip.pb = (await ops.pbRead())?.n ?? null;
+      const dir = `${home()}/Library/Caches/herdr-explorer/clip`, local = `${dir}/${Date.now()}/${clip.name}`;
+      let r = await ops.fresh(ops.dirname(local), dir);
+      if (r.ok) r = await ops.transfer({ path: clip.abs, on: clip.on }, { path: local, on: null });
+      if (this.clip !== clip) return;   // copied something else meanwhile
+      if (!r.ok) { this.say(`Couldn't copy ${clip.name} to this Mac: ${r.error}`, "error"); cx.notify(); return; }
+      const n = await ops.pbWriteFiles([local]);
+      if (this.clip !== clip) return;
+      clip.pb = n;
+      this.say(n != null ? `Copied ${clip.name}. Paste with ⌘V in Finder or on a folder` : `Copied ${clip.name}, but not onto the clipboard`, n != null ? "info" : "warning");
+      cx.notify();
     });
   }
 

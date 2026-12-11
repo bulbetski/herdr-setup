@@ -48,6 +48,11 @@ export const move = (src, dst, on) => run(MOVE, [src, dst], on);
 export const copy = (src, dst, on) => run(COPY, [src, dst], on);
 export const trash = (paths, on) => run(TRASH, paths, on);
 
+// $1 folder, $2 the cache folder it is in: empties the cache (the previous copy) and makes the folder.
+const FRESH = 'case "$1" in "$2"/*) ;; *) exit 1;; esac; rm -rf -- "$2" && mkdir -p -- "$1"';
+/** A new empty folder `dir` inside `cache` on this computer; what was in `cache` is removed. */
+export const fresh = (dir, cache) => run(FRESH, [dir, cache], null);
+
 // $1 path: to the Trash like TRASH, printing where it went, for undo: the file in ~/.Trash (macOS),
 // or the trash:// URI (Linux; the entry for that path that wasn't there before).
 const TRASH1 = 'p=$1; if [ "$(uname)" = Darwin ] && [ -x /usr/bin/trash ]; then ' +
