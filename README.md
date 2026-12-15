@@ -217,7 +217,7 @@ YouTrack включается секцией `youtrack`:
 - `ns`: неймспейс доски; токен и запросы работают на его машине. `board`: id agile-доски (из её адреса).
 - `env`: файл с `YOUTRACK_BASE_URL` и `YOUTRACK_TOKEN`, по умолчанию тот же, что у [youtrack-cli](https://pypi.org/project/youtrack-cli/) (`yt auth login`). Токен создаётся в YouTrack: Profile → Account Security → Tokens.
 - `fields`: имена своих полей доски, если они называются не как по умолчанию в YouTrack.
-- `done`: статусы, которые прячутся за «Показать завершённые».
+- `done`: статусы, задачи в которых на доске не показываются (поиск их находит).
 - `products`: для каждого значения поля `products` список репозиториев; по нему угадываются репозитории задачи.
 
 ### `~/.config/ssh-browser/config`

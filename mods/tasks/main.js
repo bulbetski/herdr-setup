@@ -329,7 +329,6 @@ export default class Tasks extends View {
     this.ns = store("ns", this.nsList()[0]?.[0] ?? "");
     this.mine = store("mine", "1") === "1";
     this.query = hinted(InputState, "Поиск по ключу, названию, людям");
-    this.showDone = false;     // finished statuses (youtrack.done) are hidden until asked
     this.showDoneTasks = store("showDoneTasks", "0") === "1"; // the work list shows the finished tasks (herdr-task done) instead
     this.confirmDone = null;   // the key whose «Завершить» was clicked once: the second click finishes it
     this.query.on("change", (_e, cx) => cx.notify());
@@ -583,8 +582,8 @@ export default class Tasks extends View {
       && (!q || `${it.key} ${it.title} ${it.dev.join(" ")} ${it.products.join(" ")}`.toLowerCase().includes(q)))
       .sort((x, y) => order(x.state) - order(y.state) || (y.updated ?? 0) - (x.updated ?? 0));
     const fin = this.done();
-    const done = matched.filter((it) => fin.includes(it.state));
-    const shown = this.showDone || q ? matched : matched.filter((it) => !fin.includes(it.state));
+    // Finished statuses (youtrack.done) stay off the board; a search still finds them.
+    const shown = q ? matched : matched.filter((it) => !fin.includes(it.state));
     const cols = narrow ? [["Ключ", 96], ["Название"]]
       : [["Ключ", 96], ["Название"], ...(this.mine ? [] : [["Исполнитель", 150]]), ["Статус", 130], ["Приоритет", 80], ["Обновлена", 80]];
     return v_flex()
@@ -604,9 +603,7 @@ export default class Tasks extends View {
           [ddmm(it.updated), 80, t.muted],
         ]),
       ], (cx) => this.pick({ kind: "issue", key: it.key }, cx), t)))
-      .when(!shown.length, (x) => x.child(div().py(8).text_size(12.5).text_color(t.dim).child(this.mine ? "Моих задач в спринте нет." : "Ничего не найдено.")))
-      .when(!q && done.length > 0, (x) => x.child(h_flex().pt(8).child(u.btn("tk-done", this.showDone ? "Скрыть завершённые" : `Показать завершённые: ${done.length}`,
-        (cx) => { this.showDone = !this.showDone; cx.notify(); }))));
+      .when(!shown.length, (x) => x.child(div().py(8).text_size(12.5).text_color(t.dim).child(this.mine ? "Моих задач в спринте нет." : "Ничего не найдено.")));
   }
 
   // The right side: an issue (description, launch), a started task (team, repos, chats), or a new task.
