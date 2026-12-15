@@ -20,3 +20,5 @@ to set it up), then `README.local.md` if it is there (this machine's accounts, n
 - Mod dev hooks (`herdr-app do file-preview.act:...` and the like) act on whatever folder the Explorer shows: never
   run them while the person works in another space.
 - Update `README.md` (generic) or `README.local.md` (this machine) when the setup changes.
+- What is set up by hand on each machine and where: `setup-map` (`show <machine>`, `check`), data in
+  `mods/setup-map/machines/*.json` (private repo). Change a machine's setup, update its file.
