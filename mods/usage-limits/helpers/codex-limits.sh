@@ -13,6 +13,10 @@
 # Not installed: say so, even if old session logs exist (they'd look like a reading).
 CODEX=$(command -v "${HERDR_USAGE_CODEX_BIN:-codex}" 2>/dev/null) || exit 127
 
+# Herdr runs this without the shell's proxy; Codex in the terminal gets it from
+# ~/.config/ns/proxy.env (the `codex` function in ~/.zshrc), so take the same file.
+[ -f "$HOME/.config/ns/proxy.env" ] && . "$HOME/.config/ns/proxy.env"
+
 {
   dir=$(mktemp -d "${TMPDIR:-/tmp}/herdr-codex-limits.XXXXXX") || exit 1
   out="$dir/out"
