@@ -1,9 +1,9 @@
 // Setup map: what is set up by hand on each machine (this computer, ones added to hc over SSH), where it lives and
-// whether it works. The data is one JSON file per machine in machines/ next to this file; bin/setup-map reads it
+// whether it works, plus the accounts that go with it (logins here, passwords in the macOS Keychain). The data is one JSON file per machine in machines/ next to this file; bin/setup-map reads it
 // and runs the checks (on other machines through hc exec), the same script agents use from a terminal.
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
-import { props, closeOverlay, theme, exec, appHome } from "herdr";
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { props, closeOverlay, theme, exec, appHome, writeTextFile } from "herdr";
 
 const RANK = { bad: 3, warn: 2, off: 1, ok: 0, info: 0 };
 const LABEL = { ok: "работает", bad: "сломано", warn: "внимание", off: "нет связи", info: "" };
@@ -30,6 +30,9 @@ export default class SetupMap extends View {
     this.fixing = {};
     this.fixOut = {};
     this.copied = null;
+    this.editing = {};   // "<machine>/<account>" -> InputState while a password is typed
+    this.revealed = {};  // "<machine>/<account>" -> the password, shown for a short while
+    this.accMsg = {};
     this.sel = store("machine", "");
     cx.spawn(async (cx) => {
       try {
@@ -77,6 +80,73 @@ export default class SetupMap extends View {
       cx.notify();
       // the result shows; the item's state follows after a fresh check
       cx.timer.after(3000, (cx) => this.check(cx));
+    });
+  }
+
+  editPw(cx, m, a) {
+    const key = `${m.id}/${a.id}`;
+    if (this.editing[key]) return;
+    const st = InputState.new({ placeholder: "пароль" });
+    st.set_masked(true);
+    st.on("submit", (_e, cx) => this.savePw(cx, m, a));
+    this.editing[key] = st;
+    this.accMsg[key] = null;
+    st.focus();
+    cx.notify();
+  }
+
+  cancelPw(cx, key) {
+    this.editing[key]?.release();
+    delete this.editing[key];
+    cx.notify();
+  }
+
+  // The password goes to a file in a private folder and from there through the script into the Keychain: it never
+  // shows in a process list, and the script deletes the file right after reading it.
+  savePw(cx, m, a) {
+    const key = `${m.id}/${a.id}`;
+    const st = this.editing[key];
+    const pw = st?.value() ?? "";
+    if (!pw) return;
+    this.accMsg[key] = { text: "сохраняю…" };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const dir = `${appHome()}/.cache/setup-map`;
+      const path = `${dir}/pw-${Date.now()}`;
+      let r;
+      try {
+        await exec("sh", ["-c", 'umask 077; mkdir -p "$0" && chmod 700 "$0"', dir]);
+        await writeTextFile(path, pw, null);
+        r = await tool(["secret", "set", m.id, a.id, "--file", path], 20000);
+      } catch (e) {
+        r = { code: 1, stderr: String(e?.message ?? e) };
+        exec("rm", ["-f", path]).catch(() => {});
+      }
+      if (r.code === 0) {
+        a.saved = true;
+        this.accMsg[key] = { text: "сохранено в Связке ключей", ok: true };
+        this.cancelPw(cx, key);
+      } else this.accMsg[key] = { text: (r.stderr || r.stdout || "не сохранилось").trim(), bad: true };
+      cx.notify();
+    });
+  }
+
+  // reveal: show it for 15 s; otherwise copy it
+  getPw(cx, m, a, reveal) {
+    const key = `${m.id}/${a.id}`;
+    if (reveal && this.revealed[key] != null) { delete this.revealed[key]; cx.notify(); return; }
+    cx.spawn(async (cx) => {
+      const r = await tool(["secret", "get", m.id, a.id], 20000).catch((e) => ({ code: 1, stderr: String(e?.message ?? e) }));
+      if (r.code !== 0) { this.accMsg[key] = { text: (r.stderr || "не нашёлся").trim(), bad: true }; cx.notify(); return; }
+      if (reveal) {
+        this.revealed[key] = r.stdout;
+        cx.timer.after(15000, (cx) => { delete this.revealed[key]; cx.notify(); });
+      } else {
+        cx.write_to_clipboard(r.stdout);
+        this.accMsg[key] = { text: "пароль скопирован", ok: true };
+        cx.timer.after(2000, (cx) => { if (this.accMsg[key]?.ok) { this.accMsg[key] = null; cx.notify(); } });
+      }
+      cx.notify();
     });
   }
 
@@ -184,6 +254,49 @@ export default class SetupMap extends View {
           .text_color(out.ok ? t.muted : t.ansi1).child(out.text.split("\n").slice(-6).join("\n"))));
     };
 
+    const account = (a) => {
+      const key = `${m.id}/${a.id}`;
+      const st = this.editing[key];
+      const msg = this.accMsg[key];
+      const field = (label, value, id) => h_flex().gap(8).items_center().text_size(12)
+        .child(div().flex_none().w(64).text_color(t.dim).child(label))
+        .child(pathRow(id, value));
+      let pwRow;
+      if (st) {
+        pwRow = h_flex().gap(6).items_center()
+          .child(div().flex_none().w(64).text_size(12).text_color(t.dim).child("Пароль"))
+          .child(div().id(`sm-pw-in-${a.id}`).w(260).h(28).px(8).flex().items_center().rounded(6).border_1().border_color(t.accent)
+            .cursor_text().on_mouse_down("left", stop).child(Input.new(st).h_full().text_size(12).text_color(t.foreground)))
+          .child(btn(`sm-pw-save-${a.id}`, "Сохранить", (cx) => this.savePw(cx, m, a), { primary: true }))
+          .child(btn(`sm-pw-cancel-${a.id}`, "Отмена", (cx) => this.cancelPw(cx, key)));
+      } else if (a.saved) {
+        const shown = this.revealed[key];
+        pwRow = h_flex().gap(6).items_center()
+          .child(div().flex_none().w(64).text_size(12).text_color(t.dim).child("Пароль"))
+          .child(div().min_w(120).text_size(11.5).font_family("JetBrains Mono").text_color(t.muted).child(shown ?? "••••••••"))
+          .child(btn(`sm-pw-show-${a.id}`, shown != null ? "Скрыть" : "Показать", (cx) => this.getPw(cx, m, a, true)))
+          .child(btn(`sm-pw-copy-${a.id}`, "Копировать", (cx) => this.getPw(cx, m, a, false)))
+          .child(btn(`sm-pw-edit-${a.id}`, "Изменить", (cx) => this.editPw(cx, m, a)));
+      } else {
+        pwRow = h_flex().gap(6).items_center()
+          .child(div().flex_none().w(64).text_size(12).text_color(t.dim).child("Пароль"))
+          .child(div().text_size(12).text_color(t.ansi3).child("не сохранён"))
+          .child(btn(`sm-pw-add-${a.id}`, "Сохранить пароль", (cx) => this.editPw(cx, m, a), { primary: true }));
+      }
+      return v_flex().id(`sm-a-${a.id}`).gap(6).p(10).rounded(8).border_1().border_color(t.border).bg(t.background)
+        .child(h_flex().gap(8).items_center()
+          .child(div().flex_none().text_size(13).font_semibold().child(a.name || a.id))
+          .when(Boolean(a.url), (x) => x.child(div().id(`sm-a-url-${a.id}`).min_w(0).truncate().text_size(11.5).text_color(t.accent)
+            .cursor_pointer().hover((s) => s.opacity(0.8)).tooltip("Открыть в браузере")
+            .on_click(() => { exec("open", [a.url]).catch(() => {}); }).child(a.url))))
+        .when(Boolean(a.login), (x) => x.child(field("Логин", a.login, `sm-a-login-${a.id}`)))
+        .when(Boolean(a.email), (x) => x.child(field("Почта", a.email, `sm-a-email-${a.id}`)))
+        .child(pwRow)
+        .when(Boolean(msg), (x) => x.child(div().text_size(11.5).text_color(msg.bad ? t.ansi1 : msg.ok ? t.ansi2 : t.dim).child(msg.text)))
+        .when(Boolean(a.notes), (x) => x.child(div().text_size(11.5).text_color(t.dim).child(a.notes)));
+    };
+    const accounts = m.accounts ?? [];
+
     const body = v_flex().id("sm-body").flex_1().min_w(0).h_full().overflow_y_scrollbar().p(14).gap(14)
       .child(v_flex().gap(4)
         .child(h_flex().gap(8).items_center()
@@ -191,6 +304,9 @@ export default class SetupMap extends View {
           .child(div().text_size(11.5).text_color(t.dim).child(m.machine ? `hc: ${m.machine}` : "этот компьютер")))
         .when(Boolean(m.about), (x) => x.child(div().text_size(12).text_color(t.muted).child(m.about)))
         .when(Boolean(this.error), (x) => x.child(div().text_size(11.5).text_color(t.ansi1).child(this.error))))
+      .when(accounts.length > 0, (x) => x.child(v_flex().gap(8)
+        .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child("Аккаунты"))
+        .children(accounts.map((a) => account(a)))))
       .children(groups.map((g, gi) => v_flex().gap(8)
         .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(g.name))
         .children(g.items.map((it) => card(it)))));
