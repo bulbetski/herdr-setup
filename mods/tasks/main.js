@@ -330,7 +330,7 @@ export default class Tasks extends View {
     this.mine = store("mine", "1") === "1";
     this.query = hinted(InputState, "Поиск по ключу, названию, людям");
     this.showDone = false;     // finished statuses (youtrack.done) are hidden until asked
-    this.showDoneTasks = false; // our own finished tasks (herdr-task done), the same
+    this.showDoneTasks = store("showDoneTasks", "0") === "1"; // the work list shows the finished tasks (herdr-task done) instead
     this.confirmDone = null;   // the key whose «Завершить» was clicked once: the second click finishes it
     this.query.on("change", (_e, cx) => cx.notify());
     this.chatMsg = hinted(InputState, "О чём чат (необязательно), Enter: открыть");
@@ -544,33 +544,33 @@ export default class Tasks extends View {
         .text_size(12.5).text_color(color ?? t.foreground).child(content)));
   }
 
-  // Tasks already started in this namespace (hidden next to the board while there are none), the finished ones
-  // under a button below them.
+  // Tasks already started in this namespace (hidden next to the board while there are none). The finished ones are a
+  // list of their own: the switch over the table shows either the tasks in work or the finished ones.
   workTable(t, u, narrow) {
     if (this.error.tasks) return div().text_size(12).text_color(t.ansi1).child(this.error.tasks);
     const all = this.tasks ?? [];
     if (!all.length) return this.hasBoard() ? div() : div().py(8).text_size(12.5).text_color(t.dim)
       .child(this.tasks ? "Задач пока нет. «+ Новая задача» заведёт первую." : "Загружаю задачи…");
     const list = all.filter((m) => !m.done), fin = all.filter((m) => m.done).sort((x, y) => y.done - x.done);
+    const showFin = this.showDoneTasks && fin.length > 0;
+    const top = fin.length
+      ? h_flex().pb(6).child(u.seg("tk-wlist", [["work", `В работе · ${list.length}`], ["done", `Завершённые · ${fin.length}`]], showFin ? "done" : "work",
+        (v) => { this.showDoneTasks = v === "done"; keep("showDoneTasks", this.showDoneTasks ? "1" : "0"); }))
+      : this.caption("В работе", null, t);
+    if (showFin) return v_flex().child(top)
+      .child(this.head(narrow ? [["Ключ", 96], ["Название"]] : [["Ключ", 96], ["Название"], ["Завершена", 110], ["Чаты", 70]], t))
+      .children(fin.map((m, i) => this.row(`tk-wd-${i}`, this.sel?.key === m.key, [
+        [m.keyless ? "—" : m.key, 96, t.muted], [m.title],
+        ...(narrow ? [] : [[when(m.done / 1000), 110, t.muted], [m.chats ? String(m.chats) : "—", 70, t.muted]]),
+      ], (cx) => this.pick({ kind: "task", key: m.key }, cx), t)));
     const cols = narrow ? [["Ключ", 96], ["Название"]] : [["Ключ", 96], ["Название"], ["Спейс", 110], ["Чаты", 70]];
-    const finCols = narrow ? [["Ключ", 96], ["Название"]] : [["Ключ", 96], ["Название"], ["Завершена", 110], ["Чаты", 70]];
-    return v_flex()
-      .child(this.caption("В работе", null, t))
+    return v_flex().child(top)
       .when(list.length > 0, (x) => x.child(this.head(cols, t))
         .children(list.map((m, i) => this.row(`tk-w-${i}`, this.sel?.key === m.key, [
           [m.keyless ? "—" : m.key, 96, t.muted], [m.title],
           ...(narrow ? [] : [[m.open ? "открыт" : "закрыт", 110, m.open ? t.ansi2 : t.dim], [m.chats ? String(m.chats) : "—", 70, t.muted]]),
         ], (cx) => this.pick({ kind: "task", key: m.key }, cx), t))))
-      .when(!list.length, (x) => x.child(div().py(8).text_size(12.5).text_color(t.dim).child("Все задачи завершены.")))
-      .when(fin.length > 0, (x) => x.child(h_flex().pt(8).child(u.btn("tk-wdone", this.showDoneTasks ? "Скрыть завершённые" : `Завершённые: ${fin.length}`,
-        (cx) => { this.showDoneTasks = !this.showDoneTasks; cx.notify(); }))))
-      .when(this.showDoneTasks && fin.length > 0, (x) => x
-        .child(div().pt(14).child(this.caption("Завершённые", null, t)))
-        .child(this.head(finCols, t))
-        .children(fin.map((m, i) => this.row(`tk-wd-${i}`, this.sel?.key === m.key, [
-          [m.keyless ? "—" : m.key, 96, t.dim], [m.title, null, t.muted],
-          ...(narrow ? [] : [[when(m.done / 1000), 110, t.dim], [m.chats ? String(m.chats) : "—", 70, t.dim]]),
-        ], (cx) => this.pick({ kind: "task", key: m.key }, cx), t))));
+      .when(!list.length, (x) => x.child(div().py(8).text_size(12.5).text_color(t.dim).child("Все задачи завершены.")));
   }
 
   boardTable(t, u, narrow) {
