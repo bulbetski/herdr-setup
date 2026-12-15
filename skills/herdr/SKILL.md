@@ -27,6 +27,14 @@ Namespaces and accounts: agents for a namespace start through wrappers that load
 (`claude-<ns>`, `codex-<ns>`, `omp-<ns>`). A namespace whose code lives on another machine runs there:
 `hc run --on <machine> ...`, never a local agent on that code.
 
+## What is set up on each machine
+
+`setup-map` lists what was set up by hand on this computer and on every hc machine (VPN clients and proxy ports,
+hosts entries, services, cron, nginx, certificates…), where each thing lives, and checks that it works:
+`setup-map` (all machines with paths), `setup-map show <machine>`, `setup-map check [machine]`. Read it before
+digging through a machine, and update its file in `~/.config/herdr-app/mods/setup-map/machines/` when you change
+that machine's setup. The Setup button in the window shows the same.
+
 ## Start a task in its own space
 
 When the user says "начни задачу X / возьми ABC-123 / заведи задачу, контекст там-то", use `herdr-task` (Mac only;

@@ -10,7 +10,7 @@ const agentKind = (p) => (p.app === "codex" || /^codex/.test(p.program?.key ?? "
 // Explorer: file-preview (github.com/bborrero14/herdr-file-preview) as the layout's left column "explorer".
 const EXPLORER = "explorer";
 // Buttons that open a mod as a window: shown only when that mod is installed in mods/.
-const OPENERS = [["redline", "MRs", "mods/changes/changes.svg"], ["tasks", "Tasks", null], ["worklog", "Worklog", null]];
+const OPENERS = [["redline", "MRs", "mods/changes/changes.svg"], ["tasks", "Tasks", null], ["worklog", "Worklog", null], ["setup-map", "Setup", null]];
 
 // A keys.json combo as Herdr's status bar writes it: "cmd-shift-e" is ⌘⇧E on macOS, Ctrl+Shift+E elsewhere.
 function shortcut(combo, mac) {

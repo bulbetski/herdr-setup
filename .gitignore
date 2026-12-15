@@ -52,6 +52,7 @@ jsconfig.json
 /programs.json
 /mods/tasks/config.json
 /mods/proxy-status/config.json
+/mods/setup-map/machines/
 /mods/redline/
 /mods/worklog/
 /herdr-shot.png
