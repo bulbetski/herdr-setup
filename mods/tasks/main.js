@@ -521,7 +521,8 @@ export default class Tasks extends View {
     const list = v_flex().id("tk-list").flex_1().min_w(0).h_full().min_h(0).overflow_y_scrollbar().px(14).py(10).gap(18)
       .when(Boolean(this.note), (x) => x.child(div().text_size(12).text_color(this.note.bad ? t.ansi1 : t.muted).child(this.note.text)))
       .child(this.workTable(t, u, narrow))
-      .when(this.hasBoard(), (x) => x.child(this.boardTable(t, u, narrow)));
+      // The finished tasks are shown alone: the board waits until the switch goes back to «В работе».
+      .when(this.hasBoard() && !(this.showDoneTasks && (this.tasks ?? []).some((m) => m.done)), (x) => x.child(this.boardTable(t, u, narrow)));
     return v_flex().size_full().bg(t.popover).text_color(t.foreground).text_size(13).child(header)
       .child(h_flex().flex_1().min_h(0).items_start().child(list).when(narrow, (x) => x.child(this.panel(t, u))));
   }
