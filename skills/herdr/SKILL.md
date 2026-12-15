@@ -35,6 +35,9 @@ hosts entries, services, cron, nginx, certificates…), where each thing lives, 
 digging through a machine, and update its file in `~/.config/herdr-app/mods/setup-map/machines/` when you change
 that machine's setup. The Setup button in the window shows the same.
 
+The map and the script live on the Mac only. On another machine (WB and the like) there is no `setup-map`: say the
+map is on the Mac, and don't try to rebuild it from that machine.
+
 ## Start a task in its own space
 
 When the user says "начни задачу X / возьми ABC-123 / заведи задачу, контекст там-то", use `herdr-task` (Mac only;
