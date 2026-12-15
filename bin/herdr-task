@@ -16,6 +16,7 @@ agents talk to each other with `hc send`; their addresses are in team.json.
   herdr-task sessions KEY        the agents' conversations in the task, newest first (live ones: in which tab)
   herdr-task chat KEY --agent claude [--model opus] [--message "..."]   a new chat tab in the task's space
   herdr-task chat KEY --resume <session id> --agent codex --folder <its folder>   continue a conversation there
+  herdr-task done KEY [--undo]   mark it finished (its space closes; folder, worktrees and branches stay), or back in work
   herdr-task ls [--ns NS]        tasks as JSON
   herdr-task board               the YouTrack sprint board as JSON (read-only)
   herdr-task issue KEY           one YouTrack issue as JSON: description, attachments, comments, a guess of its repos
@@ -394,6 +395,19 @@ def m_edit(a):
     return {"meta": m, "team": team}
 
 
+def m_done(a):
+    """Marks a task finished (done: the time, ms) or back in work (done: None) in its meta.json."""
+    f = os.path.join(expand(a["dir"]), "meta.json")
+    with open(f) as h:
+        m = json.load(h)
+    if a.get("done"):
+        m["done"] = a["done"]
+    else:
+        m.pop("done", None)
+    write(f, json.dumps(m, ensure_ascii=False, indent=2))
+    return m
+
+
 def m_briefs(a):
     """Each role's folder (its agent's working folder; impl works in the task folder) and BRIEF.md."""
     d = expand(a["dir"])
@@ -649,7 +663,7 @@ def m_yt_files(a):
     return out
 
 
-MACHINE = {"home": m_home, "repos": m_repos, "tasks": m_tasks, "create": m_create, "edit": m_edit, "briefs": m_briefs, "team": m_team,
+MACHINE = {"home": m_home, "repos": m_repos, "tasks": m_tasks, "create": m_create, "edit": m_edit, "done": m_done, "briefs": m_briefs, "team": m_team,
            "chat_dir": m_chat_dir, "sessions": m_sessions,
            "yt_board": m_yt_board, "yt_issue": m_yt_issue, "yt_files": m_yt_files}
 
@@ -1086,6 +1100,19 @@ def cmd_edit(conf, a):
     return {"key": meta["key"], "repos": [r["name"] for r in meta["repos"]], "context": [c["path"] for c in meta["context"]], "told": told}
 
 
+def cmd_done(conf, a):
+    """A finished task leaves the work list: the mark goes into meta.json and its space closes (the agents stop; their
+    chats can be continued later). Nothing on disk is removed. --undo takes the mark off."""
+    m = find_task(conf, a.key, a.ns)
+    done = None if a.undo else int(time.time() * 1000)
+    on_machine(m.get("on"), "done", {"dir": m["dir"], "done": done})
+    closed = False
+    if done and m["space"]:
+        app("space.close", id=m["space"], confirmed=True)
+        closed = True
+    return {"key": m["key"], "done": done, "closed": closed}
+
+
 def find_task(conf, key, ns=None):
     tasks = [m for m in all_tasks(conf, ns) if m.get("key") == key]
     if not tasks:
@@ -1135,7 +1162,7 @@ def cmd_chat(conf, a):
 def cmd_board(conf, a):
     ns, yarg = youtrack(conf)
     b = on_machine(ns["on"], "yt_board", yarg)
-    local = {m["key"]: m for m in all_tasks(conf, ns["id"]) if "key" in m}
+    local = {m["key"]: m for m in all_tasks(conf, ns["id"]) if "key" in m and not m.get("done")}
     for it in b["issues"]:
         m = local.get(it["key"])
         it["task"] = {"open": m["open"], "preset": m.get("preset"), "repos": [r["name"] for r in m["repos"]]} if m else None
@@ -1236,6 +1263,10 @@ def main():
     c.add_argument("--name", help="the tab's name")
     c.add_argument("--resume", help="a session id to continue")
     c.add_argument("--folder", help="the folder the continued session ran in")
+    d = sub.add_parser("done")
+    d.add_argument("key")
+    d.add_argument("--ns")
+    d.add_argument("--undo", action="store_true", help="back in work")
     l = sub.add_parser("ls")
     l.add_argument("--ns")
     sub.add_parser("board")
@@ -1255,6 +1286,8 @@ def main():
             out = cmd_open(conf, a)
         elif a.cmd == "edit":
             out = cmd_edit(conf, a)
+        elif a.cmd == "done":
+            out = cmd_done(conf, a)
         elif a.cmd == "sessions":
             out = cmd_sessions(conf, a)
         elif a.cmd == "chat":

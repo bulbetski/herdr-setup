@@ -1,7 +1,8 @@
 // Tasks: a YouTrack sprint board (optional), the tasks already started in each namespace, and taking one in
 // work: its own space with a team of agents (presets in config.json, briefs in roles/). A list on the left,
 // the selected issue or task on the right: its description, the launch panel (repos, team, materials), and a
-// started task's team, repos and chats (live ones focus their tab, others continue in a new one).
+// started task's team, repos and chats (live ones focus their tab, others continue in a new one). A started task
+// can be finished (herdr-task done: its space closes, nothing is removed) and then sits under «Завершённые».
 // Everything goes through bin/herdr-task, which agents in chat use too. YouTrack is only read: nothing here
 // writes to it. The board, the lists and the issues seen are kept in localStorage: shown at once, refreshed behind.
 import { View, div, image } from "gpui-kit";
@@ -329,6 +330,8 @@ export default class Tasks extends View {
     this.mine = store("mine", "1") === "1";
     this.query = hinted(InputState, "Поиск по ключу, названию, людям");
     this.showDone = false;     // finished statuses (youtrack.done) are hidden until asked
+    this.showDoneTasks = false; // our own finished tasks (herdr-task done), the same
+    this.confirmDone = null;   // the key whose «Завершить» was clicked once: the second click finishes it
     this.query.on("change", (_e, cx) => cx.notify());
     this.chatMsg = hinted(InputState, "О чём чат (необязательно), Enter: открыть");
     this.chatMsg.on("change", (_e, cx) => cx.notify());
@@ -423,7 +426,7 @@ export default class Tasks extends View {
 
   pick(sel, cx, view = null) {
     if (this.sel && sel && this.sel.kind === sel.kind && this.sel.key === sel.key && !view) { this.sel = null; keep("sel", "null"); cx.notify(); return; }
-    this.sel = sel; keep("sel", JSON.stringify({ ...sel, ns: this.ns })); this.modelMenu = null; this.launch = null;
+    this.sel = sel; keep("sel", JSON.stringify({ ...sel, ns: this.ns })); this.modelMenu = null; this.launch = null; this.confirmDone = null;
     const task = this.taskOf(sel);
     this.view = view ?? (task ? "task" : "about");
     if (sel.kind === "issue") {
@@ -453,13 +456,15 @@ export default class Tasks extends View {
 
   newTask(cx) { this.sel = { kind: "new", key: "" }; this.modelMenu = null; this.launch = new Launch(this, this.ns, null, cx); this.view = "launch"; cx.notify(); }
 
+  // close: true closes the window after it, a function runs after it instead.
   run(cx, key, label, args, close) {
     if (this.busy[key]) return;
     this.busy[key] = label; this.note = null; cx.notify();
     cx.spawn(async (cx) => {
       try {
         await htJson(args, 600000);
-        if (close) { closeOverlay(props().overlay); return; }
+        if (typeof close === "function") close(cx);
+        else if (close) { closeOverlay(props().overlay); return; }
       } catch (e) { this.note = { text: `${key}: ${errText(e)}`, bad: true }; }
       delete this.busy[key]; cx.notify();
     });
@@ -473,6 +478,15 @@ export default class Tasks extends View {
     }
     this.run(cx, m.key, "Открываю чат…", ["chat", m.key, "--ns", this.ns, "--agent", s.agent, "--resume", s.id, "--folder", s.folder,
       "--name", (s.title || s.who).slice(0, 24)], true);
+  }
+
+  // Finish a task or take it back in work; the list is read again after it.
+  setDone(m, done, cx) {
+    this.confirmDone = null;
+    this.run(cx, m.key, done ? "Завершаю…" : "Возвращаю…", ["done", m.key, "--ns", this.ns, ...(done ? [] : ["--undo"])], (cx) => {
+      this.note = { text: done ? `${m.keyless ? m.title : m.key}: завершена${m.open ? ", спейс закрыт" : ""}` : `${m.keyless ? m.title : m.key}: снова в работе` };
+      this.load(cx);
+    });
   }
 
   setNs(cx, ns) { if (ns === this.ns) return; this.ns = ns; keep("ns", ns); this.sel = null; this.launch = null; this.load(cx); }
@@ -530,20 +544,33 @@ export default class Tasks extends View {
         .text_size(12.5).text_color(color ?? t.foreground).child(content)));
   }
 
-  // Tasks already started in this namespace (hidden next to the board while there are none).
+  // Tasks already started in this namespace (hidden next to the board while there are none), the finished ones
+  // under a button below them.
   workTable(t, u, narrow) {
     if (this.error.tasks) return div().text_size(12).text_color(t.ansi1).child(this.error.tasks);
-    const list = this.tasks ?? [];
-    if (!list.length) return this.hasBoard() ? div() : div().py(8).text_size(12.5).text_color(t.dim)
+    const all = this.tasks ?? [];
+    if (!all.length) return this.hasBoard() ? div() : div().py(8).text_size(12.5).text_color(t.dim)
       .child(this.tasks ? "Задач пока нет. «+ Новая задача» заведёт первую." : "Загружаю задачи…");
+    const list = all.filter((m) => !m.done), fin = all.filter((m) => m.done).sort((x, y) => y.done - x.done);
     const cols = narrow ? [["Ключ", 96], ["Название"]] : [["Ключ", 96], ["Название"], ["Спейс", 110], ["Чаты", 70]];
+    const finCols = narrow ? [["Ключ", 96], ["Название"]] : [["Ключ", 96], ["Название"], ["Завершена", 110], ["Чаты", 70]];
     return v_flex()
       .child(this.caption("В работе", null, t))
-      .child(this.head(cols, t))
-      .children(list.map((m, i) => this.row(`tk-w-${i}`, this.sel?.key === m.key, [
-        [m.keyless ? "—" : m.key, 96, t.muted], [m.title],
-        ...(narrow ? [] : [[m.open ? "открыт" : "закрыт", 110, m.open ? t.ansi2 : t.dim], [m.chats ? String(m.chats) : "—", 70, t.muted]]),
-      ], (cx) => this.pick({ kind: "task", key: m.key }, cx), t)));
+      .when(list.length > 0, (x) => x.child(this.head(cols, t))
+        .children(list.map((m, i) => this.row(`tk-w-${i}`, this.sel?.key === m.key, [
+          [m.keyless ? "—" : m.key, 96, t.muted], [m.title],
+          ...(narrow ? [] : [[m.open ? "открыт" : "закрыт", 110, m.open ? t.ansi2 : t.dim], [m.chats ? String(m.chats) : "—", 70, t.muted]]),
+        ], (cx) => this.pick({ kind: "task", key: m.key }, cx), t))))
+      .when(!list.length, (x) => x.child(div().py(8).text_size(12.5).text_color(t.dim).child("Все задачи завершены.")))
+      .when(fin.length > 0, (x) => x.child(h_flex().pt(8).child(u.btn("tk-wdone", this.showDoneTasks ? "Скрыть завершённые" : `Завершённые: ${fin.length}`,
+        (cx) => { this.showDoneTasks = !this.showDoneTasks; cx.notify(); }))))
+      .when(this.showDoneTasks && fin.length > 0, (x) => x
+        .child(div().pt(14).child(this.caption("Завершённые", null, t)))
+        .child(this.head(finCols, t))
+        .children(fin.map((m, i) => this.row(`tk-wd-${i}`, this.sel?.key === m.key, [
+          [m.keyless ? "—" : m.key, 96, t.dim], [m.title, null, t.muted],
+          ...(narrow ? [] : [[when(m.done / 1000), 110, t.dim], [m.chats ? String(m.chats) : "—", 70, t.dim]]),
+        ], (cx) => this.pick({ kind: "task", key: m.key }, cx), t))));
   }
 
   boardTable(t, u, narrow) {
@@ -593,20 +620,28 @@ export default class Tasks extends View {
     const m = this.taskOf(this.sel);
     const tabs = [...(m ? [["task", "Задача"]] : []), ...(it ? [["about", "Описание"]] : [])];
     const meta = it ? [it.priority, it.dev.join(", "), it.products.join(", "), it.updated ? `обновлена ${ddmm(it.updated)}` : ""].filter(Boolean).join(" · ") : "";
-    const primary = m
+    const primary = m?.done
+      ? u.btn("tk-undone", this.busy[m.key] ?? "Вернуть в работу", (cx) => this.setDone(m, false, cx),
+        { primary: true, tooltip: "Задача снова в списке «В работе». Спейс откроет «Перейти в спейс» или новый чат" })
+      : m
       ? u.btn("tk-open", this.busy[m.key] ?? (m.open ? "Перейти в спейс" : "Открыть спейс"), (cx) => this.run(cx, m.key, "Открываю…", ["open", m.key, "--ns", this.ns], true),
         { primary: true, tooltip: m.open ? "Показать спейс задачи" : "Открыть спейс заново: агенты продолжат свои разговоры" })
       : this.view === "launch" ? u.btn("tk-back", "← Назад к описанию", (cx) => { this.view = "about"; this.launch = null; cx.notify(); })
         : u.btn("tk-take", "Взять в работу", (cx) => { this.startLaunch(cx); cx.notify(); }, { primary: true, tooltip: "Выбрать репозитории, команду и материалы, потом запустить" });
     const head = v_flex().px(18).pt(14).pb(12).gap(8).border_b(1).border_color(t.border)
       .child(h_flex().gap(6).items_center()
-        .child(div().flex_1().text_size(12).text_color(t.muted).child(it ? `${this.sel.key} · ${it.state}` : m?.keyless ? "без номера" : this.sel.key))
+        .child(div().flex_1().text_size(12).text_color(t.muted).child([it ? `${this.sel.key} · ${it.state}` : m?.keyless ? "без номера" : this.sel.key,
+          ...(m?.done ? [`завершена ${when(m.done / 1000)}`] : [])].join(" · ")))
         .when(Boolean(it), (x) => x
           .child(u.btn("tk-yt", "YouTrack ↗", () => openUrl(it.url))))
         .child(close))
       .child(div().text_size(16).font_semibold().child(it?.title ?? m?.title ?? ""))
       .when(Boolean(meta), (x) => x.child(div().text_size(12).text_color(t.muted).child(meta)))
-      .child(h_flex().pt(2).gap(8).items_center().child(primary).child(div().flex_1())
+      .child(h_flex().pt(2).gap(8).items_center().child(primary)
+        .when(Boolean(m) && !m.done && !this.busy[m.key], (x) => x.child(this.confirmDone === m.key
+          ? u.btn("tk-done-yes", "Точно завершить?", (cx) => this.setDone(m, true, cx), { on: true, tooltip: m.open ? "Спейс закроется, агенты остановятся. Папка, worktree и ветки останутся" : "Папка, worktree и ветки останутся" })
+          : u.btn("tk-done-ask", "Завершить", (cx) => { this.confirmDone = m.key; cx.notify(); }, { tooltip: "Убрать из «В работе» в «Завершённые»" })))
+        .child(div().flex_1())
         .when(tabs.length > 1 && this.view !== "launch", (x) => x.child(u.seg("tk-tab", tabs, this.view, (v) => { this.view = v; }))));
     let body;
     if (this.view === "launch" && this.launch) body = this.launch.render(t, u);
