@@ -16,7 +16,6 @@ agents talk to each other with `hc send`; their addresses are in team.json.
                                  the task works on; TASK.md's lists follow and the agents are told (--quiet: not told)
   herdr-task flow KEY [--fetch]  where the task stands on its way to prod (config flow.<ns>): each stop's status, the next
                                  step, the history, as JSON; --mark STOP:ok|failed [--note], --reset STOP, --skip STOP
-  herdr-task stage KEY           merge the task's branch on top of origin/release-stage and push it (the panel's button)
   herdr-task adopt --space ID [--title T] [--key K]   make an existing chat a task: folder, TASK.md, team.json with its
                                  terminal, the task panel above it (no new space, the terminal stays)
   herdr-task sessions KEY        the agents' conversations in the task, newest first (live ones: in which tab)
@@ -1254,109 +1253,6 @@ def m_flow_record(a):
     return {"marks": m["flow_marks"], "skip": m["flow_skip"], "last": last, "history": m.get("flow_history") or []}
 
 
-MIGRATION = re.compile(r"(^|/)migrations?/(?:[^/]*/)*(\d+)_[^/]+$")
-
-
-def migration_clash(wt, mb, ref):
-    """Migrations the task's branch adds whose number another file in that folder of ref already has: ["dir/00031_x.sql
-    (в release-stage уже 00031_y.sql)"]. And the ones below ref's newest there (goose would refuse them out of order)."""
-    added = [f for f in git(wt, "diff", "--name-only", "--diff-filter=A", mb, "HEAD")[1].splitlines() if MIGRATION.search(f)]
-    clash, low = [], []
-    for f in added:
-        folder, name = os.path.split(f)
-        num = MIGRATION.search(f).group(2)
-        there = [x for x in git(wt, "ls-tree", "--name-only", ref + ":" + folder)[1].splitlines() if re.match(r"\d+_", x)]
-        same = [x for x in there if x.split("_", 1)[0] == num and x != name]
-        if same:
-            clash.append("%s (в %s уже %s)" % (f, ref.replace("origin/", ""), ", ".join(same)))
-        elif there and name not in there and int(num) < max(int(x.split("_", 1)[0]) for x in there):
-            low.append(f)
-    return clash, low
-
-
-def m_stage(a):
-    """The task's branch goes onto a shared test branch (release-stage, say: a commit there deploys to stage by itself):
-    in each repo with work, from a fresh origin/<ref> in a worktree of its own (<task>/.stage/<repo>), the task's HEAD
-    merged on top (--no-ff) and pushed to origin/<ref>, never forced. The task's own branch is pushed first when it has
-    commits the remote lacks (its MR shows what goes to stage). A migration number already taken there, a dirty
-    worktree, a merge conflict or a refused push stop that repo; a merge the executor prepared and committed in
-    .stage/<repo> (after a conflict) is pushed as it is when it still sits on top of origin/<ref>."""
-    d = expand(a["dir"])
-    meta, _, _, _ = read_task(d)
-    ref = a.get("ref") or "release-stage"
-    out = {}
-    for r in meta["repos"]:
-        if a.get("repos") and r["name"] not in a["repos"]:
-            continue
-        wt, main, name = r["wt"], r["main"], r["name"]
-        res = out[name] = {"ok": False}
-        if not os.path.isdir(wt):
-            res["error"] = "нет worktree"
-            continue
-        if [x for x in git(wt, "status", "--porcelain", "--untracked-files=no")[1].splitlines() if x.strip()]:
-            res["error"] = "есть незакоммиченное"
-            continue
-        git(main, "fetch", "--quiet", "origin", timeout=180)
-        oref = "origin/" + ref
-        if git(main, "rev-parse", "--verify", "--quiet", oref + "^{commit}")[0] != 0:
-            res["error"] = "на origin нет ветки %s" % ref
-            continue
-        head = git(wt, "rev-parse", "HEAD")[1]
-        br = git(wt, "branch", "--show-current")[1] or meta.get("branch") or ""
-        if git(wt, "merge-base", "--is-ancestor", head, oref)[0] == 0:
-            res.update(ok=True, already=True)
-            continue
-        mb = git(wt, "merge-base", "HEAD", "origin/" + r["base"])[1]
-        clash, low = migration_clash(wt, mb, oref) if mb else ([], [])
-        if clash:
-            res["error"] = "номер миграции занят: %s" % "; ".join(clash)
-            continue
-        if low:
-            res["warning"] = "миграции ниже последней в %s: %s" % (ref, ", ".join(low))
-        tmp = os.path.join(d, ".stage", name)
-        prepared = os.path.isdir(tmp) and git(tmp, "merge-base", "--is-ancestor", head, "HEAD")[0] == 0 \
-            and git(tmp, "merge-base", "--is-ancestor", oref, "HEAD")[0] == 0 and not git(tmp, "status", "--porcelain")[1].strip()
-        if not prepared:
-            if os.path.exists(tmp):
-                git(main, "worktree", "remove", "--force", tmp)
-                if os.path.exists(tmp):
-                    shutil.rmtree(tmp, ignore_errors=True)
-                git(main, "worktree", "prune")
-            code, _, err = git(main, "worktree", "add", "--detach", tmp, oref)
-            if code != 0:
-                res["error"] = "worktree от %s: %s" % (ref, err.splitlines()[-1] if err else code)
-                continue
-            msg = "%sMerge %s into %s" % ("" if meta.get("keyless") or not meta.get("key") else "[%s] " % meta["key"], br or head[:10], ref)
-            code, _, err = git(tmp, "merge", "--no-ff", "--no-edit", "-m", msg, head)
-            if code != 0:
-                files = [x for x in git(tmp, "diff", "--name-only", "--diff-filter=U")[1].splitlines() if x]
-                git(tmp, "merge", "--abort")
-                git(main, "worktree", "remove", "--force", tmp)
-                res["error"] = "конфликт с %s" % ref
-                res["conflict"] = files or [(err.splitlines() or ["?"])[-1]]
-                continue
-        if br and count(wt, "HEAD", "--not", "--remotes") > 0:
-            code, _, err = git(wt, "push", "-u", "origin", br, timeout=180)
-            if code != 0:
-                res["error"] = "пуш ветки задачи: %s" % (err.splitlines()[-1] if err else code)
-                res["kept"] = tmp
-                continue
-            res["pushed_branch"] = br
-        code, _, err = git(tmp, "push", "origin", "HEAD:refs/heads/" + ref, timeout=180)
-        if code != 0:
-            res["error"] = "пуш %s: %s" % (ref, err.splitlines()[-1] if err else code)
-            res["kept"] = tmp
-            continue
-        res.update(ok=True, commit=git(tmp, "rev-parse", "--short", "HEAD")[1], prepared=prepared)
-        git(main, "fetch", "--quiet", "origin", ref, timeout=120)
-        git(main, "worktree", "remove", "--force", tmp)
-    try:
-        os.rmdir(os.path.join(d, ".stage"))
-    except OSError:
-        pass
-    return out
-
-
 # Files a closed task may leave in a worktree that can be made again (build output, caches, deps): anything else git
 # doesn't track keeps the worktree, as uncommitted or unpushed work does.
 REBUILT = re.compile(r"(^|/)(node_modules|vendor|bin|dist|build|out|target|\.next|\.nuxt|\.cache|__pycache__|coverage|tmp|\.idea|"
@@ -1619,21 +1515,6 @@ def m_kill(a):
         return True
     except (OSError, ValueError):
         return False
-
-
-def m_push(a):
-    """The task's own branch pushed in the repos given, where it has commits the remote lacks; never forced."""
-    meta, _, _, _ = read_task(expand(a["dir"]))
-    out = {}
-    for r in meta["repos"]:
-        if a.get("repos") and r["name"] not in a["repos"] or not os.path.isdir(r["wt"]):
-            continue
-        br = git(r["wt"], "branch", "--show-current")[1] or meta.get("branch") or ""
-        if not br or not count(r["wt"], "HEAD", "--not", "--remotes"):
-            continue
-        code, _, err = git(r["wt"], "push", "-u", "origin", br, timeout=180)
-        out[r["name"]] = "запушено" if code == 0 else "пуш: %s" % (err.splitlines()[-1] if err else code)
-    return out
 
 
 def session_file(agent, sid, folder):
@@ -2246,9 +2127,9 @@ def m_answer(a):
 MACHINE = {"home": m_home, "repos": m_repos, "tasks": m_tasks, "create": m_create, "edit": m_edit, "done": m_done, "briefs": m_briefs, "team": m_team,
            "chat_dir": m_chat_dir, "sessions": m_sessions,
            "yt_board": m_yt_board, "yt_issue": m_yt_issue, "yt_files": m_yt_files,
-           "flow_state": m_flow_state, "pipeline": m_pipeline, "flow_skip": m_flow_skip, "flow_record": m_flow_record, "stage": m_stage, "close": m_close, "meta_set": m_meta_set, "section": m_section,
+           "flow_state": m_flow_state, "pipeline": m_pipeline, "flow_skip": m_flow_skip, "flow_record": m_flow_record, "close": m_close, "meta_set": m_meta_set, "section": m_section,
            "restore": m_restore, "scan": m_scan, "adopt": m_adopt, "panel_order": m_panel_order,
-           "cache_set": m_cache_set, "world_line": m_world_line, "meta_get": m_meta_get, "kill": m_kill, "push": m_push,
+           "cache_set": m_cache_set, "world_line": m_world_line, "meta_get": m_meta_get, "kill": m_kill,
            "handoff_facts": m_handoff_facts, "handoff_part": m_handoff_part, "blind_review": m_blind_review, "blind_prepare": m_blind_prepare, "blind_collect": m_blind_collect, "blind_resolve": m_blind_resolve, "blind_files": m_blind_files, "tails_git": m_tails_git,
            "history": m_history, "answer": m_answer}
 
@@ -3006,52 +2887,6 @@ def cmd_flow(conf, a):
         return extras(conf, ns, m, st, view)
     return extras(conf, ns, m, st, record(ns, m, st, view, manual))
 
-
-def cmd_stage(conf, a):
-    """The panel's «Выкатить на release-stage»: the task's branch merged on top of origin/<ref> and pushed (m_stage), on
-    the owner's click and confirmation only. Writes a history line; on a conflict also gives the prompt that asks the
-    executor to prepare the merge (it doesn't push: this command pushes what it prepared)."""
-    m, ns = task_by(conf, a)
-    f, nf = flow_conf(conf, ns["id"])
-    sid = a.stop or "release-stage"
-    stop = next((x for x in nf.get("stops") or [] if x["id"] == sid), None)
-    if not stop or stop.get("kind") != "ref" or stop.get("ref") in ("tag", "{base}"):
-        raise Fail("stage: no branch stop %r in flow.%s" % (sid, ns["id"]))
-    ref = stop["ref"]
-    st = on_machine(ns["on"], "flow_state", dict(flow_args(conf, ns), dir=m["dir"]))
-    view0 = flow_view(conf, ns, st)
-    working = view0["working"]
-    if not working:
-        raise Fail("у задачи нет коммитов: выкатывать нечего")
-    only = [x.strip() for x in (a.repos or "").split(",") if x.strip()]
-    if only:
-        bad = [n for n in only if n not in working]
-        if bad:
-            raise Fail("--repos: у задачи нет работы в %s (есть: %s)" % (", ".join(bad), ", ".join(working)))
-        working = [n for n in working if n in only]
-    if a.dry_run:
-        return {"dry_run": True, "ref": ref, "repos": working, "stop": sid}
-    res = on_machine(ns["on"], "stage", {"dir": m["dir"], "ref": ref, "repos": working}, timeout=900)
-    st = on_machine(ns["on"], "flow_state", dict(flow_args(conf, ns, fresh=True), dir=m["dir"]))
-    view = flow_view(conf, ns, st)
-    s0, s1 = stop_in(view0, sid), stop_in(view, sid)
-    said = []
-    for n, r in res.items():
-        said.append("%s: %s" % (n, ("уже там" if r.get("already") else "влито и запушено %s" % r.get("commit", "")) if r.get("ok") else r.get("error", "?")))
-    manual = {"entries": [{"at": int(time.time() * 1000), "stop": sid, "from": s0["status"], "to": s1["status"], "source": "manual",
-                           "note": ("выкатка: " + "; ".join(said))[:300]}], "last": {sid: s1["status"]}}
-    view = record(ns, m, st, view, manual)
-    conflicts = dict((n, r) for n, r in res.items() if r.get("conflict"))
-    prompt = None
-    if conflicts:
-        meta = st["meta"]
-        msg = "%sMerge %s into %s" % ("" if meta.get("keyless") or not meta.get("key") else "[%s] " % meta["key"], meta.get("branch") or "<ветка задачи>", ref)
-        prompt = fill(prompt_of(f, "stage-conflict"), {"ref": ref, "dir": m["dir"], "msg": msg, "conflicts": "; ".join(
-            "%s (worktree задачи %s; файлы: %s)" % (n, st["repos"][n].get("wt", ""), ", ".join(r["conflict"][:12])) for n, r in conflicts.items())})
-    return {"result": res, "flow": view, "conflict_prompt": prompt}
-
-
-# ---------- closing a task: its result, its card, its worktrees ----------
 
 def live_terminals():
     try:
@@ -3848,8 +3683,7 @@ def cmd_snooze(conf, a):
 
 # ---- «Довести до…»: the panel's steps walked one by one until a stop needs the owner ----
 
-OWNER_STEPS = {"mr": "открыть MR: кнопка в панели", "open_mr": "ревью у коллеги", "menu": "отметка теста",
-               "stage": "выкатка на release-stage: кнопка в панели", "merge": "слияние в main: кнопка в панели"}
+OWNER_STEPS = {"open_mr": "ревью у коллеги", "menu": "отметка теста"}
 
 
 def bg(args, log):
@@ -3911,8 +3745,8 @@ def wait_turn(addr, check_stop, start_timeout=150, timeout=5400):
 
 def cmd_ship_run(conf, a):
     """The driver of «Довести до…»: the next step of the way, one at a time, as «Дальше» would do it, until the target
-    is passed. Stops at the first ✗, at anything the owner does (review by a colleague, a test mark, the panel's MR,
-    stage and merge buttons, prod's word), at a question from the executor, and when a step changes nothing."""
+    is passed. Stops at the first ✗, at anything the owner does (review by a colleague, a test mark, prod's word), at a
+    question from the executor, and when a step changes nothing."""
     m, ns = task_by(conf, a)
     f, _ = flow_conf(conf, ns["id"])
     tries = {}
@@ -3974,12 +3808,6 @@ def cmd_ship_run(conf, a):
             return end("stopped", "шаг «%s» не сдвинул остановку" % nxt["label"].replace("Дальше: ", ""))
         label = nxt["label"].replace("Дальше: ", "")
         set_ship(now=s["label"] if s.get("label") else label)
-        if act == "push":
-            res = on_machine(ns["on"], "push", {"dir": m["dir"], "repos": view.get("working")}, timeout=600)
-            note(s["id"], "довести: %s: %s" % (label, "; ".join("%s %s" % kv for kv in res.items()) or "пушить нечего"))
-            if any("пуш:" in v for v in res.values()):
-                return end("stopped", "пуш не прошёл")
-            continue
         if act != "prompt" or not nxt.get("prompt"):
             return end("stopped", "шаг «%s» делает владелец" % label)
         if terminal_states().get(addr) == "working":
@@ -4540,13 +4368,6 @@ def main():
     fl.add_argument("--reset", help="take the owner's mark (and pass-by) off a stop")
     fl.add_argument("--no-record", action="store_true", help="don't write what changed into meta.json (flow_last, flow_history)")
     fl.add_argument("--repos", help="the steps' prompts for these repos of the task only, comma-separated (the stops stay the whole task's)")
-    sg = sub.add_parser("stage")
-    sg.add_argument("key", nargs="?")
-    sg.add_argument("--ns")
-    sg.add_argument("--dir")
-    sg.add_argument("--stop", help="the stop of the shared test branch (default release-stage)")
-    sg.add_argument("--repos", help="only these repos of the task, comma-separated (default: every repo with work)")
-    sg.add_argument("--dry-run", action="store_true", help="say what would go where, change nothing")
     ad = sub.add_parser("adopt")
     ad.add_argument("--space", required=True, help="the chat's space id (wb/sp… for another machine)")
     ad.add_argument("--terminal", help="which chat of the space (default: the first Claude or Codex one, active tab first)")
@@ -4672,10 +4493,6 @@ def main():
                 raise Fail("pipeline: a task key, or --dir with --ns")
             m, ns = task_by(conf, a)
             out = on_machine(ns["on"], "pipeline", {"dir": m["dir"], "repo": a.repo, "ref": a.ref}, timeout=120)
-        elif a.cmd == "stage":
-            if not (a.key or a.dir):
-                raise Fail("stage: a task key, or --dir with --ns")
-            out = cmd_stage(conf, a)
         elif a.cmd == "adopt":
             out = cmd_adopt(conf, a)
         elif a.cmd == "sessions":
