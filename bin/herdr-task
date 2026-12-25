@@ -2851,6 +2851,17 @@ def flow_view(conf, ns, st):
              "skippable": bool(stop.get("skippable")), "actions": actions, "kind": stop.get("kind"), "ref": stop.get("ref"),
              "tested": bool(stop.get("tested")), "needs": stop.get("needs"), "blocked_by": blocked,
              "section": stop.get("section"), "notes": stop.get("notes")}
+        if working and stop.get("kind") in ("commits", "mr", "review", "ref"):
+            # The stop for each repo with work on its own, for the task panel's grid of services × stops: what that repo
+            # alone shows; the owner's word on the stop (a mark, a skip) and a stop passed by or not needed hold for
+            # every repo, except where that repo has it passed already. The stop's own status stays the whole task's.
+            by = {}
+            for n in working:
+                s1, d1 = stop_auto(stop, st, [n])
+                if status != auto and (source == "manual" or s1 not in ("ok", "na")):
+                    s1, d1 = status, note
+                by[n] = {"status": s1, "detail": d1}
+            x["by_repo"] = by
         if stop.get("kind") == "ref":
             # Each repo there on its own, for the task panel's line per service (repos without work too).
             x["per_repo"] = dict((n, ref_state(stop, st, n)) for n, r in repos.items() if not r.get("missing"))
