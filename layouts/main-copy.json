@@ -1,0 +1,315 @@
+{
+  "id": "root",
+  "cloned_from": {
+    "name": "main",
+    "version": "0.1.15"
+  },
+  "toast": "toast-plus",
+  "type": "row",
+  "children": [
+    {
+      "id": "modes",
+      "type": "block",
+      "content": {
+        "mod": "modes"
+      },
+      "size": {
+        "px": 48
+      },
+      "min": 48,
+      "max": 48,
+      "window_drag": true
+    },
+    {
+      "id": "rail",
+      "type": "block",
+      "content": {
+        "mod": "rail"
+      },
+      "size": {
+        "px": 64
+      },
+      "min": 64,
+      "max": 64,
+      "window_drag": true
+    },
+    {
+      "id": "sidebar",
+      "type": "column",
+      "children": [
+        {
+          "id": "side",
+          "type": "stack",
+          "children": [
+            {
+              "id": "side-spaces",
+              "type": "block",
+              "content": {
+                "mod": "space-folders"
+              }
+            },
+            {
+              "id": "side-inbox",
+              "type": "block",
+              "content": {
+                "mod": "inbox",
+                "props": {
+                  "part": "side"
+                }
+              }
+            },
+            {
+              "id": "side-reviews",
+              "type": "block",
+              "content": {
+                "mod": "devflow",
+                "props": {
+                  "part": "side"
+                }
+              }
+            },
+            {
+              "id": "side-worklog",
+              "type": "block",
+              "content": {
+                "mod": "worklog",
+                "props": {
+                  "part": "side"
+                }
+              }
+            }
+          ],
+          "active": "side-spaces"
+        }
+      ],
+      "size": {
+        "px": 300
+      },
+      "min": 220,
+      "max": 520,
+      "background": "chrome",
+      "resizable": false
+    },
+    {
+      "id": "files",
+      "type": "column",
+      "children": [
+        {
+          "id": "side-files",
+          "type": "stack",
+          "active": "files-home",
+          "children": [
+            {
+              "id": "files-home",
+              "type": "block",
+              "content": {
+                "mod": "files-panel"
+              }
+            },
+            {
+              "id": "files-tree",
+              "type": "block",
+              "content": {
+                "mod": "file-preview",
+                "props": {
+                  "mode": "tree"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "size": {
+        "px": 280
+      },
+      "min": 200,
+      "max": 560,
+      "background": "chrome",
+      "hidden": true
+    },
+    {
+      "id": "work",
+      "type": "column",
+      "children": [
+        {
+          "id": "tabs",
+          "type": "block",
+          "content": {
+            "mod": "tabs-plus"
+          },
+          "size": {
+            "px": 42
+          },
+          "window_drag": true
+        },
+        {
+          "id": "center",
+          "type": "stack",
+          "children": [
+            {
+              "id": "center-main",
+              "type": "block",
+              "content": {
+                "tab": "active",
+                "pane": {
+                  "header": {
+                    "content": {
+                      "mod": "pane"
+                    },
+                    "reveal": "always",
+                    "height": 30,
+                    "position": "top"
+                  },
+                  "background": "background",
+                  "border": {
+                    "width": 1,
+                    "color": "border"
+                  },
+                  "focus": {
+                    "width": 1,
+                    "color": "accent"
+                  },
+                  "radius": 10,
+                  "gap": 8,
+                  "lone": true
+                }
+              },
+              "padding": 8
+            },
+            {
+              "id": "center-inbox",
+              "type": "block",
+              "content": {
+                "mod": "inbox",
+                "props": {
+                  "part": "main"
+                }
+              }
+            },
+            {
+              "id": "center-changes",
+              "type": "block",
+              "content": {
+                "mod": "changes-panel",
+                "props": {
+                  "part": "main"
+                }
+              }
+            },
+            {
+              "id": "center-tasks",
+              "type": "block",
+              "content": {
+                "mod": "tasks",
+                "props": {
+                  "part": "main"
+                }
+              }
+            },
+            {
+              "id": "center-reviews",
+              "type": "block",
+              "content": {
+                "mod": "devflow",
+                "props": {
+                  "part": "main"
+                }
+              }
+            },
+            {
+              "id": "center-worklog",
+              "type": "block",
+              "content": {
+                "mod": "worklog",
+                "props": {
+                  "part": "main"
+                }
+              }
+            }
+          ],
+          "active": "center-main"
+        },
+        {
+          "id": "status-row",
+          "type": "row",
+          "children": [
+            {
+              "id": "status",
+              "type": "block",
+              "content": {
+                "mod": "workspace-status-plus"
+              },
+              "size": {
+                "weight": 3
+              }
+            },
+            {
+              "id": "tps",
+              "type": "block",
+              "content": {
+                "mod": "tps"
+              },
+              "size": {
+                "px": 150
+              }
+            },
+            {
+              "id": "ssh-browser",
+              "type": "block",
+              "content": {
+                "mod": "ssh-browser"
+              },
+              "size": {
+                "px": 0
+              }
+            },
+            {
+              "id": "proxy-status",
+              "type": "block",
+              "content": {
+                "mod": "proxy-status"
+              },
+              "size": {
+                "px": 0
+              }
+            },
+            {
+              "id": "usage-limits",
+              "type": "block",
+              "content": {
+                "mod": "usage-limits"
+              },
+              "size": {
+                "weight": 1.2000000476837158
+              },
+              "min": 330
+            }
+          ],
+          "size": {
+            "px": 28
+          },
+          "resizable": false
+        }
+      ],
+      "resizable": false
+    }
+  ],
+  "background": "canvas",
+  "theme": {
+    "light": "whitby-light",
+    "dark": "whitby-dark"
+  },
+  "terminal_padding": [
+    14,
+    12
+  ],
+  "divider": {
+    "width": 1,
+    "color": "border"
+  },
+  "titlebar": "none",
+  "traffic_lights": [
+    10,
+    16
+  ]
+}

@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""herdr-access: are the logins on each machine still good? Checks only, never logs in.
+
+What is checked comes from what is set up, not from a list kept by hand:
+  - accounts of each namespace profile (~/.config/ns/<ns>.env): Claude (CLAUDE_CONFIG_DIR), Codex (CODEX_HOME),
+    gh (GH_CONFIG_DIR); the same account used by two profiles is checked once
+  - glab, gcloud, YouTrack (youtrack-cli's .env: /api/users/me), db (dbbroker's `db ping`, each server), when installed
+  - the network items of the setup-map machine file (VPN and proxy checks); while a corporate VPN is down, the checks
+    that need it (glab, YouTrack, db) are left out and one item says «VPN не поднят»
+Mac and every hc machine with a setup-map file and agents (wb): there through `hc exec --on`.
+
+Result: ~/.herdr/state/world-line.d/access.json, items only for what is broken, each with the command that fixes it
+as text ("fix") and an action that opens a terminal on that machine with the command typed, not run.
+
+  herdr-access            check everything, write access.json (also prints it)
+  herdr-access fix ID     open a terminal with the fix command of item ID typed in (the person presses Enter)
+  herdr-access --local    (on a machine) run the checks here, print results as JSON
+Runs at 8:30 and every hour (launchd com.zakhar.herdr-access).
+"""
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+
+HOME = os.path.expanduser("~")
+APP = os.path.join(HOME, ".config/herdr-app")
+STATE = os.path.join(HOME, ".herdr/state")
+OUT = os.path.join(STATE, "world-line.d/access.json")
+NS_WORLD = {"dd": "dd", "personal": "pe", "wb": "wb"}
+NET_ITEMS = ["proxy", "corp-vpn", "v2rayn"]  # setup-map items that tell whether the network is up
+CORP_GATE = "corp-vpn"                        # while this one is down, corp checks are skipped
+
+
+def which(name):
+    p = shutil.which(name)
+    if p:
+        return p
+    for d in ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"):
+        q = os.path.join(os.path.expanduser(d), name)
+        if os.access(q, os.X_OK):
+            return q
+    return None
+
+
+def sh(cmd, timeout=40, env=None):
+    """Run; (code, first lines of stderr+stdout). stdout of token printers is never kept by callers."""
+    try:
+        r = subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True, text=True, timeout=timeout, env=env,
+                           executable="/bin/bash" if isinstance(cmd, str) else None)
+        return r.returncode, (r.stdout + "\n" + r.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return 124, "timeout"
+    except OSError as e:
+        return 127, str(e)
+
+
+def scrub(s):
+    """No token-looking text leaves this script."""
+    s = re.sub(r"(gh[opsu]_|glpat-|ya29\.|sk-)[A-Za-z0-9_\-.]+", r"\1***", s or "")
+    return re.sub(r"[A-Za-z0-9_\-]{32,}", "***", s)
+
+
+# ---------- checks on this machine ----------
+
+def ns_profiles():
+    """{ns: {CLAUDE_CONFIG_DIR, CODEX_HOME, GH_CONFIG_DIR}} from ~/.config/ns/*.env (values as the profile sets them)."""
+    out = {}
+    for f in sorted(glob.glob(os.path.join(HOME, ".config/ns/*.env"))):
+        ns = os.path.basename(f)[:-4]
+        code, txt = sh(". %s >/dev/null 2>&1; printf '%%s|%%s|%%s' \"$CLAUDE_CONFIG_DIR\" \"$CODEX_HOME\" \"$GH_CONFIG_DIR\"" % shlex.quote(f), 10)
+        parts = (txt.splitlines()[-1] if txt else "||").split("|")
+        while len(parts) < 3:
+            parts.append("")
+        out[ns] = {"claude": parts[0], "codex": parts[1], "gh": parts[2]}
+    return out
+
+
+def item(id, world, text, fix=None, level="attention", detail=None):
+    return {"id": id, "world": world, "kind": "access", "text": text, "fix": fix, "level": level, "detail": scrub(detail or "")[:300]}
+
+
+def check_local(arg):
+    """Run every check here. arg: {"world": default world, "net": [{id, name, check}], "host": machine name or ""}."""
+    world = arg.get("world") or "dd"
+    machine = arg.get("host") or ""
+    out = []
+    corp_down = False
+    for n in arg.get("net") or []:
+        code, txt = sh(n["check"], 30)
+        if code in (1, 2):
+            first = (txt.splitlines() or [""])[0]
+            if n["id"] == CORP_GATE:
+                corp_down = True
+                out.append(item("vpn", world, "VPN не поднят", n.get("fix"), detail=first))
+            else:
+                out.append(item("net:" + n["id"], world, "%s: %s" % (n.get("short") or n["name"], first), n.get("fix"), detail=txt))
+    profiles = ns_profiles()
+    done = set()
+    for ns, acc in sorted(profiles.items(), key=lambda kv: (kv[0] != world, kv[0])):
+        w = NS_WORLD.get(ns, world)
+        wrap = lambda prog: ("%s-%s" % (prog, ns)) if which("%s-%s" % (prog, ns)) else "ns-exec %s %s" % (ns, prog)
+        nsx = "ns-exec %s " % shlex.quote(ns) if which("ns-exec") else ""
+        if which("claude") and ("claude", acc["claude"]) not in done:
+            done.add(("claude", acc["claude"]))
+            code, txt = sh(nsx + "claude auth status --json", 30)
+            try:
+                st = json.loads(txt[txt.index("{"):txt.rindex("}") + 1])
+            except ValueError:
+                st = {}
+            if code != 0 or not st.get("loggedIn"):
+                out.append(item("claude:" + ns, w, "claude: нет входа", wrap("claude") + " auth login", detail=txt))
+            else:
+                exp = st.get("loginExpiresAt")
+                if isinstance(exp, (int, float)) and exp > 0:
+                    left = exp / (1000.0 if exp > 1e11 else 1.0) - time.time()
+                    if left < 2 * 86400:
+                        out.append(item("claude-exp:" + ns, w, "claude: вход кончится через %d ч" % max(0, left // 3600),
+                                        wrap("claude") + " setup-token", level="info"))
+        if which("codex") and ("codex", acc["codex"]) not in done:
+            done.add(("codex", acc["codex"]))
+            code, txt = sh(nsx + "codex login status", 30)
+            if code != 0 or "logged in" not in txt.lower() or "not logged in" in txt.lower():
+                out.append(item("codex:" + ns, w, "codex: нет входа", wrap("codex") + " login", detail=txt))
+        if which("gh") and acc["gh"] and ("gh", acc["gh"]) not in done:
+            done.add(("gh", acc["gh"]))
+            code, txt = sh(nsx + "gh auth status", 30)
+            if code != 0:
+                out.append(item("gh:" + ns, w, "gh %s: вход истёк" % ns, "ns-exec %s gh auth login" % ns, detail=txt))
+    if which("gh") and ("gh", "") not in done and not any(a["gh"] for a in profiles.values()):
+        code, txt = sh("gh auth status", 30)
+        if code != 0:
+            out.append(item("gh", world, "gh: вход истёк", "gh auth login", detail=txt))
+    if which("gcloud"):
+        code, txt = sh("gcloud auth print-access-token >/dev/null", 40)
+        if code != 0:
+            first = next((l for l in txt.splitlines() if "ERROR" in l), txt.splitlines()[0] if txt else "")
+            out.append(item("gcloud", world, "gcloud: вход истёк", "gcloud auth login", detail=first))
+    if not corp_down:
+        if which("glab"):
+            code, txt = sh("glab auth status", 30)
+            if code != 0 or "✓ Logged in" not in txt and "Logged in to" not in txt:
+                out.append(item("glab", world, "glab: токен истёк", "glab auth login", detail=txt))
+        ytenv = os.path.join(HOME, ".config/youtrack-cli/.env")
+        if os.path.exists(ytenv):
+            env = {}
+            with open(ytenv) as h:
+                for line in h:
+                    m = re.match(r"\s*(?:export\s+)?(\w+)\s*=\s*(.*)$", line)
+                    if m:
+                        env[m.group(1)] = m.group(2).strip().strip("'\"")
+            base, tok = env.get("YOUTRACK_BASE_URL", "").rstrip("/"), env.get("YOUTRACK_TOKEN", "")
+            if base and tok:
+                req = urllib.request.Request(base + "/api/users/me?fields=login", headers={"Authorization": "Bearer " + tok, "Accept": "application/json"})
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # corp host: direct
+                try:
+                    opener.open(req, timeout=15).read()
+                except urllib.error.HTTPError as e:
+                    if e.code in (401, 403):
+                        out.append(item("yt", world, "YouTrack: токен не пускает", "yt auth login", detail="HTTP %d" % e.code))
+                    else:
+                        out.append(item("yt", world, "YouTrack отвечает %d" % e.code, None, level="info"))
+                except Exception as e:
+                    out.append(item("yt", world, "YouTrack не отвечает", None, level="info", detail=str(e)))
+        if which("db"):
+            code, txt = sh("db ping", 60)
+            for line in txt.splitlines():
+                m = re.match(r"^(\S+)\s+FAIL\s+(.*)$", line)
+                if m:
+                    why = m.group(2)
+                    word = "не пускает" if re.search(r"auth|SASL|password", why, re.I) else "не отвечает"
+                    out.append(item("db:" + m.group(1), world, "db %s %s" % (m.group(1), word), "db ping %s" % m.group(1), detail=why))
+    for x in out:
+        x["machine"] = machine
+    return out
+
+
+# ---------- on the Mac: all machines ----------
+
+def setup_map():
+    out = {}
+    for f in glob.glob(os.path.join(APP, "mods/setup-map/machines/*.json")):
+        try:
+            with open(f) as h:
+                d = json.load(h)
+        except (OSError, ValueError):
+            continue
+        out[d.get("machine") or ""] = d
+    return out
+
+
+def net_of(d):
+    if not d:
+        return []
+    by = {it["id"]: it for it in d.get("items", []) if it.get("check")}
+    out = []
+    for i in NET_ITEMS:
+        if i in by:
+            it = by[i]
+            out.append({"id": i, "name": it.get("name", i), "short": it.get("name", i).split(" (")[0], "check": it["check"],
+                        "fix": ("setup-map fix %s %s" % (d.get("machine") or "mac", i)) if it.get("fix") else None})
+    return out
+
+
+def hc_machines():
+    try:
+        ls = json.loads(subprocess.run([which("hc") or "hc", "ls", "--json"], capture_output=True, text=True, timeout=20).stdout or "{}")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+    return {m["name"]: m.get("state") for m in ls.get("machines", [])}
+
+
+def remote(machine, arg):
+    with open(os.path.abspath(__file__)) as h:
+        src = h.read()
+    r = subprocess.run([which("hc") or "hc", "exec", "--on", machine, "-i", "python3", "-", "--local", json.dumps(arg)],
+                       input=src, capture_output=True, text=True, timeout=240)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout).strip()[-300:])
+    return json.loads(r.stdout)
+
+
+def action_for(x):
+    return {"cmd": [os.path.join(APP, "bin/herdr-access"), "fix", x["id_full"]]} if x.get("fix") else None
+
+
+def run_all():
+    sm = setup_map()
+    machines = hc_machines()
+    items = check_local({"world": "dd", "net": net_of(sm.get("") or sm.get(None)), "host": ""})
+    # machines with agents: the machines of the task namespaces (mods/tasks/config.json), e.g. wb
+    try:
+        with open(os.path.join(APP, "mods/tasks/config.json")) as h:
+            agent_machines = {x.get("machine") for x in json.load(h).get("namespaces", {}).values() if x.get("machine")}
+    except (OSError, ValueError):
+        agent_machines = set()
+    for m in sorted(agent_machines):
+        d = sm.get(m)
+        if machines.get(m) != "connected":
+            items.append(dict(item("machine", m, "%s не на связи" % m, "hc machine login %s" % m), machine=""))
+            continue
+        try:
+            items += remote(m, {"world": NS_WORLD.get(m, m), "net": net_of(d), "host": m})
+        except Exception as e:
+            items.append(dict(item("check", m, "проверка доступов не прошла", None, level="info", detail=str(e)), machine=""))
+    for x in items:
+        x["id_full"] = "access:%s:%s" % (x.get("machine") or "mac", x["id"])
+    data = {"updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "items": [{"id": x["id_full"], "world": x["world"], "kind": "access", "text": x["text"], "action": action_for(x),
+                       "level": x["level"], "fix": x.get("fix"), "machine": x.get("machine") or "", "detail": x.get("detail") or ""}
+                      for x in items]}
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    tmp = OUT + ".tmp"
+    with open(tmp, "w") as h:
+        json.dump(data, h, ensure_ascii=False, indent=1)
+    os.replace(tmp, OUT)
+    return data
+
+
+def fix(item_id):
+    """Open a terminal on the item's machine with its fix command typed in; nothing runs until Enter."""
+    try:
+        with open(OUT) as h:
+            data = json.load(h)
+    except (OSError, ValueError):
+        raise SystemExit("no %s yet: run herdr-access" % OUT)
+    it = next((x for x in data.get("items", []) if x["id"] == item_id), None)
+    if not it or not it.get("fix"):
+        raise SystemExit("no fix for %s" % item_id)
+    cmd = it["fix"]
+    note = shlex.quote("Чтобы починить: " + it["text"] + ". Enter запускает команду, её можно поправить.")
+    machine = it.get("machine") or ""
+    if cmd.startswith("setup-map ") or cmd.startswith("hc "):
+        machine = ""  # these run on the Mac
+    if machine:
+        # bash 4+ on the other machine: read -i puts the command on the line, ready to edit.
+        script = "printf '%%s\\n' %s; read -e -i %s -p '$ ' c && eval \"$c\"; exec \"${SHELL:-bash}\" -l" % (note, shlex.quote(cmd))
+        argv = ["bash", "-c", script]
+    else:
+        # macOS ships bash 3.2 without read -i; zsh's vared does the same.
+        script = "printf '%%s\\n' %s; c=%s; vared -p '$ ' c && eval \"$c\"; exec zsh -l" % (note, shlex.quote(cmd))
+        argv = ["zsh", "-c", script]
+    args = {"name": "вход: " + it["text"][:30], "argv": argv}
+    if machine:
+        args["machine"] = machine
+    if os.environ.get("HERDR_ACCESS_NO_FOCUS"):  # tests: don't take the window
+        args["focus"] = False
+    # A second click shows the space the first one opened instead of opening another.
+    app = which("herdr-app") or "herdr-app"
+    try:
+        spaces = json.loads(subprocess.run([app, "ls"], capture_output=True, text=True, timeout=15).stdout or "{}").get("spaces", [])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        spaces = []
+    old = next((s for s in spaces if s.get("name") == args["name"] and (s.get("machine") or "") == machine), None)
+    if old:
+        r = subprocess.run([app, "do", "space.select", json.dumps({"id": old["id"]})], capture_output=True, text=True, timeout=15)
+        print(r.stdout.strip() or r.stderr.strip())
+        return
+    r = subprocess.run([which("herdr-app") or "herdr-app", "do", "space.new", json.dumps(args)], capture_output=True, text=True, timeout=30)
+    print(r.stdout.strip() or r.stderr.strip())
+
+
+def main():
+    # launchd and hc exec start with a bare PATH
+    extra = [os.path.join(HOME, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", os.path.join(HOME, ".nvm/versions/node/current/bin")]
+    extra += sorted(glob.glob(os.path.join(HOME, ".nvm/versions/node/*/bin")))[-1:]
+    os.environ["PATH"] = ":".join([p for p in extra if os.path.isdir(p)] + [os.environ.get("PATH", "/usr/bin:/bin")])
+    a = sys.argv[1:]
+    if a[:1] == ["--local"]:
+        print(json.dumps(check_local(json.loads(a[1]) if len(a) > 1 else {}), ensure_ascii=False))
+    elif a[:1] == ["fix"] and len(a) > 1:
+        fix(a[1])
+    elif a[:1] in (["-h"], ["--help"]):
+        print(__doc__)
+    else:
+        data = run_all()
+        if sys.stdout.isatty():
+            print(json.dumps(data, ensure_ascii=False, indent=1))
+
+
+if __name__ == "__main__":
+    main()

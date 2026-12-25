@@ -1,0 +1,887 @@
+#!/usr/bin/env python3
+"""db with a notebook: a thin wrapper in front of a password-less database command (`db`, dbbroker).
+
+Installed as ~/.local/bin/db on the machine that has the real one (default /usr/local/bin/db), and that folder
+comes first in PATH for agents. Every `db pg` call is passed through unchanged; after the answer the wrapper writes
+one line to the investigation notebook of the Herdr space it runs in, ~/.herdr/notebooks/<space>/queries.jsonl:
+the query as a way to check (the text, numbers from WHERE on known id columns turned into parameters), server and
+database, time, row count, a hash of the result (no data is stored), a fingerprint of the touched tables' columns
+and the main commit of the repo the agent works in. The agent adds one-line findings with the data time:
+
+    db nb note 7 "начисление src=0 есть, выплата не создана"     -> «на 14:02: начисление …»
+    db nb show [--space S] [--json]   queries and findings with freshness words, earlier notebooks on the same ids
+    db nb rerun <n|all|space:n> [--set col=value] [--show]   run again and compare with what it was
+    db nb check <n|all>               did the columns change, did the service code change
+    db nb find <id|key|word>          notebooks by employee or office id, task key, text
+    db nb runbook <n> <topic>         save the query to ~/DataGripProjects/work/<topic>.sql with a checked header
+    db nb list                        all notebooks
+    db nb nightly                     EXPLAIN every saved runbook (reads no data); broken ones go to the review queue
+
+Other `db` commands go straight to the real one. Config: ~/.herdr/notebooks/config.json
+    {"real_db": "/usr/local/bin/db", "id_columns": [...], "key_pattern": "...", "runbooks": "~/DataGripProjects/work",
+     "rules_world": "wb"}
+The sidebar reads ~/.herdr/state/notebooks/<space>.json ({"text": "тетрадь: 7 запросов · 3 вывода"}) once a notebook
+has three queries. Python 3.9+, stdlib only.
+"""
+import datetime as dt
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+BASE = os.path.join(HOME, ".herdr", "notebooks")
+STATE = os.path.join(HOME, ".herdr", "state", "notebooks")
+DEFAULTS = {
+    "real_db": "/usr/local/bin/db",
+    "id_columns": ["user_id", "account_id", "order_id"],
+    "key_pattern": r"\b[A-Z][A-Za-z]{1,9}-\d{2,6}\b",
+    "runbooks": "~/DataGripProjects/work",
+    "rules_world": "wb",
+    "fresh_hours": 2,
+}
+SCHEMA_TTL = 600
+
+
+def cfg():
+    c = dict(DEFAULTS)
+    try:
+        with open(os.path.join(BASE, "config.json")) as fh:
+            c.update(json.load(fh))
+    except (OSError, ValueError):
+        pass
+    return c
+
+
+CFG = cfg()
+REAL = os.path.expanduser(CFG["real_db"])
+
+
+def now():
+    return dt.datetime.now().astimezone()
+
+
+def parse_ts(s):
+    try:
+        return dt.datetime.fromisoformat(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def load_json(path, default):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as fh:
+        json.dump(data, fh, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def err(msg):
+    sys.stderr.write(msg + "\n")
+
+
+def plural(n, one, few, many):
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
+# ---------------------------------------------------------------- where am I: the Herdr space
+
+def space_of_terminal():
+    """(space id, space title) from the hc terminal labels; cached for an hour per terminal."""
+    tid = os.environ.get("HC_TERMINAL_ID")
+    cache_path = os.path.join(BASE, ".terminals.json")
+    if tid:
+        cache = load_json(cache_path, {})
+        c = cache.get(tid)
+        if c and time.time() - c.get("ts", 0) < 3600:
+            return c["space"], c.get("title") or ""
+        hc = shutil.which("hc") or os.path.join(HOME, ".local", "bin", "hc")
+        try:
+            r = subprocess.run([hc, "get", tid], capture_output=True, text=True, timeout=5)
+            labels = (json.loads(r.stdout) or {}).get("labels") or {}
+            sp = labels.get("herdr.space")
+            if sp:
+                title = (labels.get("where") or "").split(" / ")[0].strip()
+                cache[tid] = {"space": sp, "title": title, "ts": time.time()}
+                try:
+                    write_json(cache_path, cache)
+                except OSError:
+                    pass
+                return sp, title
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    # outside Herdr: one notebook per folder and day
+    cwd = os.getcwd()
+    name = re.sub(r"[^\w.-]+", "-", os.path.basename(cwd) or "home")
+    return "dir-%s-%s" % (name, now().strftime("%Y%m%d")), os.path.basename(cwd)
+
+
+def nb_dir(space):
+    return os.path.join(BASE, re.sub(r"[^\w.:-]+", "-", space))
+
+
+class Locked:
+    def __init__(self, d):
+        os.makedirs(d, exist_ok=True)
+        self.fh = open(os.path.join(d, ".lock"), "w")
+
+    def __enter__(self):
+        fcntl.flock(self.fh, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.fh, fcntl.LOCK_UN)
+        self.fh.close()
+
+
+def read_nb(d):
+    out = []
+    try:
+        with open(os.path.join(d, "queries.jsonl")) as fh:
+            for line in fh:
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return out
+
+
+def append(d, rec):
+    with open(os.path.join(d, "queries.jsonl"), "a") as fh:
+        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+# ---------------------------------------------------------------- the query: parameters, tables, schema, commit
+
+def parse_pg(args):
+    """args after 'pg': server, --db, flags, sql (last positional)."""
+    server = db = sql = None
+    flags = []
+    i = 0
+    pos = []
+    while i < len(args):
+        a = args[i]
+        if a in ("--db", "--limit", "--timeout") and i + 1 < len(args):
+            if a == "--db":
+                db = args[i + 1]
+            else:
+                flags += [a, args[i + 1]]
+            i += 2
+            continue
+        if a.startswith("--db="):
+            db = a[5:]
+        elif a.startswith(("--limit=", "--timeout=")) or a == "--json":
+            flags.append(a)
+        else:
+            pos.append(a)
+        i += 1
+    if pos:
+        server = pos[0]
+    if len(pos) > 1:
+        sql = pos[-1]
+    return server, db, flags, sql
+
+
+def id_re():
+    cols = "|".join(re.escape(c) for c in CFG["id_columns"])
+    return re.compile(r"\b((?:[a-z_][\w]*\.)?(%s))\s*(=|in)\s*(\(\s*'?\d+'?(?:\s*,\s*'?\d+'?)*\s*\)|'?\d+'?)" % cols, re.I)
+
+
+def parametrize(sql):
+    params = {}
+
+    def sub(m):
+        col = m.group(2).lower()
+        val = re.sub(r"[()'\s]", "", m.group(4))
+        name = col
+        k = 2
+        while name in params and params[name] != val:
+            name = "%s%d" % (col, k)
+            k += 1
+        params[name] = val
+        return "%s %s :%s" % (m.group(1), m.group(3), name) if m.group(3).lower() == "=" else "%s in (:%s)" % (m.group(1), name)
+    return id_re().sub(sub, sql), params
+
+
+def unparametrize(sql_param, params):
+    def sub(m):
+        v = params.get(m.group(1))
+        return v if v is not None else m.group(0)
+    return re.sub(r":([a-z_]\w*)\b", sub, sql_param)
+
+
+def tables_of(sql):
+    s = re.sub(r"--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'", " ", sql, flags=re.S)
+    ctes = {m.lower() for m in re.findall(r"(?:\bwith|,)\s*(?:recursive\s+)?([a-z_]\w*)\s+as\s*\(", s, re.I)}
+    out = []
+    for m in re.findall(r"\b(?:from|join)\s+((?:\"?[a-z_][\w$]*\"?\.)?\"?[a-z_][\w$]*\"?)", s, re.I):
+        t = m.replace('"', "").lower()
+        if t in ctes or t.split(".")[-1] in ("lateral", "unnest", "generate_series", "jsonb_array_elements", "select"):
+            continue
+        if t not in out:
+            out.append(t)
+    return out[:12]
+
+
+def real_db(args, stdin=None, timeout=120):
+    return subprocess.run([REAL] + args, input=stdin, capture_output=True, text=True, timeout=timeout)
+
+
+def schema(server, db, tables):
+    """{table: {"cols": {name: type}, "fp": hash}} from information_schema; cached for 10 minutes."""
+    if not tables:
+        return {}
+    cache_path = os.path.join(BASE, ".schema-cache.json")
+    cache = load_json(cache_path, {})
+    key = lambda t: "%s|%s|%s" % (server, db or "", t)
+    out, need = {}, []
+    for t in tables:
+        c = cache.get(key(t))
+        if c and time.time() - c.get("ts", 0) < SCHEMA_TTL:
+            out[t] = {"cols": c["cols"], "fp": c["fp"]}
+        else:
+            need.append(t)
+    if need:
+        qual = [t for t in need if "." in t]
+        bare = [t for t in need if "." not in t]
+        conds = []
+        if qual:
+            conds.append("(table_schema || '.' || table_name) in (%s)" % ",".join("'%s'" % t for t in qual))
+        if bare:
+            conds.append("(table_name in (%s) and table_schema not in ('pg_catalog','information_schema'))"
+                         % ",".join("'%s'" % t for t in bare))
+        q = ("select table_schema, table_name, column_name, data_type from information_schema.columns where %s "
+             "order by table_schema, table_name, ordinal_position" % " or ".join(conds))
+        args = ["pg", server] + (["--db", db] if db else []) + ["--json", "--limit", "0", q]
+        try:
+            r = real_db(args, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return out
+        if r.returncode != 0:
+            return out
+        found = {}
+        for line in r.stdout.splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            full = "%s.%s" % (row["table_schema"], row["table_name"])
+            for t in need:
+                if t == full or ("." not in t and t == row["table_name"]):
+                    found.setdefault(t, {})[row["column_name"]] = row["data_type"]
+        for t in need:
+            cols = found.get(t, {})
+            fp = hashlib.sha1("\n".join("%s:%s" % kv for kv in sorted(cols.items())).encode()).hexdigest()[:12] if cols else ""
+            out[t] = {"cols": cols, "fp": fp}
+            cache[key(t)] = {"cols": cols, "fp": fp, "ts": time.time()}
+        try:
+            write_json(cache_path, cache)
+        except OSError:
+            pass
+    return out
+
+
+def main_commit(cwd):
+    try:
+        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=5)
+        if top.returncode != 0:
+            return None
+        repo = top.stdout.strip()
+        for ref in ("origin/main", "origin/master"):
+            r = subprocess.run(["git", "-C", repo, "rev-parse", "-q", "--verify", ref], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0:
+                return {"repo": repo, "ref": ref, "sha": r.stdout.strip()[:12]}
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def rows_of(stdout, stderr, as_json):
+    m = re.search(r"\(first (\d+) rows?; more exist", stderr or "")
+    if m:
+        return int(m.group(1)), True
+    m = re.search(r"\((\d+) rows?\)", stderr or "")
+    if m:
+        return int(m.group(1)), False
+    if as_json:
+        return sum(1 for l in (stdout or "").splitlines() if l.strip().startswith("{")), False
+    return None, False
+
+
+def short_sql(sql, tables):
+    first = (sql.strip().split() or ["?"])[0].lower()
+    if tables:
+        return "%s … from %s …" % (first, ", ".join(tables[:3]))
+    s = re.sub(r"\s+", " ", sql.strip())
+    return s if len(s) <= 70 else s[:69] + "…"
+
+
+# ---------------------------------------------------------------- freshness words
+
+def fmt_day(t):
+    return t.strftime("%m-%d")
+
+
+def latest_ok(q, recs):
+    """The newest time this query's answer was seen: the query itself or a rerun that gave the same result."""
+    t = parse_ts(q.get("ts"))
+    for r in recs:
+        if r.get("type") == "query" and r.get("rerun_of") in (q.get("ref"), str(q.get("id"))) and r.get("hash") == q.get("hash"):
+            rt = parse_ts(r.get("ts"))
+            if rt and (t is None or rt > t):
+                t = rt
+    return t
+
+
+def last_check(q, recs):
+    c = None
+    for r in recs:
+        if r.get("type") == "check" and r.get("of") == q.get("id"):
+            c = r
+    return c
+
+
+def fresh_word(q, recs, current):
+    c = last_check(q, recs)
+    if c and c.get("changed"):
+        return "схема поменялась %s: %s" % (fmt_day(parse_ts(c["ts"])), c["changed"][0])
+    t = latest_ok(q, recs)
+    if t is None:
+        return ""
+    age = now() - t
+    if current and age < dt.timedelta(hours=CFG["fresh_hours"]):
+        return "сейчас"
+    if t.date() == now().date():
+        return "сегодня " + t.strftime("%H:%M")
+    return "%s · перепроверить" % fmt_day(t)
+
+
+# ---------------------------------------------------------------- notebook views
+
+def queries(recs):
+    return [r for r in recs if r.get("type") == "query"]
+
+
+def notes_by(recs):
+    out = {}
+    for r in recs:
+        if r.get("type") == "note":
+            out.setdefault(r.get("of"), []).append(r)
+    return out
+
+
+def meta_of(d):
+    return load_json(os.path.join(d, "meta.json"), {})
+
+
+def write_state(space, d):
+    recs = read_nb(d)
+    qs = queries(recs)
+    notes = notes_by(recs)
+    path = os.path.join(STATE, re.sub(r"[^\w.:-]+", "-", space) + ".json")
+    if len(qs) < 3:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    n_notes = sum(1 for q in qs if notes.get(q["id"]))
+    unnoted = [q["id"] for q in qs if not notes.get(q["id"]) and not q.get("rerun_of")]
+    meta = meta_of(d)
+    write_json(path, {"text": "тетрадь: %d %s · %d %s" % (len(qs), plural(len(qs), "запрос", "запроса", "запросов"),
+                                                          n_notes, plural(n_notes, "вывод", "вывода", "выводов")),
+                      "updated": now().isoformat(timespec="seconds"), "space": space, "title": meta.get("title"),
+                      "queries": len(qs), "notes": n_notes, "unnoted": unnoted,
+                      "nudge": ("допиши выводы к " + " ".join("#%d" % i for i in unnoted)) if unnoted else None})
+
+
+def all_notebooks():
+    out = []
+    for d in glob.glob(os.path.join(BASE, "*", "queries.jsonl")):
+        d = os.path.dirname(d)
+        out.append((os.path.basename(d), d))
+    return out
+
+
+def ids_of(qs):
+    vals = {}
+    for q in qs:
+        for k, v in (q.get("params") or {}).items():
+            for x in str(v).split(","):
+                vals.setdefault(x, re.sub(r"\d+$", "", k))
+    return vals
+
+
+def earlier_on_same_ids(space, qs):
+    """Other notebooks that used the same ids or task keys: (age days, line)."""
+    mine = ids_of(qs)
+    keys = set(meta_of(nb_dir(space)).get("keys") or [])
+    out = []
+    if not mine and not keys:
+        return out
+    for sp, d in all_notebooks():
+        if sp == space:
+            continue
+        recs = read_nb(d)
+        oq = queries(recs)
+        theirs = ids_of(oq)
+        common = [v for v in mine if v in theirs]
+        mk = set(meta_of(d).get("keys") or []) & keys
+        if not common and not mk:
+            continue
+        notes = notes_by(recs)
+        hit = [q for q in oq if any(v in str((q.get("params") or {}).values()) for v in common)] or oq
+        q = hit[-1]
+        last_note = (notes.get(q["id"]) or [{}])[-1].get("text") or ""
+        t = parse_ts(q.get("ts"))
+        what = ("%s %s" % (mine[common[0]], common[0])) if common else sorted(mk)[0]
+        title = meta_of(d).get("title") or sp
+        out.append(((now() - t).days if t else 999,
+                    "%s · %s · «%s» · %s · %s → db nb rerun %s:%d" % (what, fmt_day(t) if t else "?", title,
+                                                                       last_note or "без вывода",
+                                                                       fresh_word(q, recs, False), sp, q["id"])))
+    return sorted(out)
+
+
+def cmd_show(argv):
+    as_json = "--json" in argv
+    space = None
+    if "--space" in argv:
+        space = argv[argv.index("--space") + 1]
+    cur_space, _ = space_of_terminal()
+    space = space or cur_space
+    d = nb_dir(space)
+    recs = read_nb(d)
+    qs = queries(recs)
+    notes = notes_by(recs)
+    meta = meta_of(d)
+    current = space == cur_space
+    rows = []
+    for q in qs:
+        t = parse_ts(q["ts"])
+        rows.append({"id": q["id"], "time": t.strftime("%H:%M") if t else "", "day": fmt_day(t) if t else "",
+                     "server": q.get("server"), "db": q.get("db"), "sql": short_sql(q.get("sql") or "", q.get("tables") or []),
+                     "rows": q.get("rows"), "more": q.get("more"), "params": q.get("params") or {},
+                     "notes": [n["text"] for n in notes.get(q["id"], [])], "word": fresh_word(q, recs, current),
+                     "rerun_of": q.get("rerun_of")})
+    earlier = earlier_on_same_ids(space, qs)
+    if as_json:
+        print(json.dumps({"space": space, "title": meta.get("title"), "queries": rows,
+                          "earlier": [l for a, l in earlier if a < 30]}, ensure_ascii=False))
+        return 0
+    if not qs:
+        print("Тетрадь пуста (%s)." % space)
+        return 0
+    n_notes = sum(1 for q in qs if notes.get(q["id"]))
+    print("Тетрадь «%s» · %d %s · %d %s" % (meta.get("title") or space, len(qs), plural(len(qs), "запрос", "запроса", "запросов"),
+                                           n_notes, plural(n_notes, "вывод", "вывода", "выводов")))
+    for r in rows:
+        rows_txt = "%s%s стр." % (r["rows"], "+" if r["more"] else "") if r["rows"] is not None else "? стр."
+        pm = " ".join("%s=%s" % kv for kv in r["params"].items())
+        print("#%d %s · %s · %s%s · %s · %s" % (r["id"], r["time"] if r["day"] == fmt_day(now()) else "%s %s" % (r["day"], r["time"]),
+                                             r["server"] + ("/" + r["db"] if r["db"] else ""), r["sql"],
+                                             (" · " + pm) if pm else "", rows_txt, r["word"]))
+        for n in r["notes"]:
+            print("   вывод: " + n)
+    un = [r["id"] for r in rows if not r["notes"] and not r["rerun_of"]]
+    if un:
+        print("Без вывода: %s → db nb note %d \"…\"" % (" ".join("#%d" % i for i in un), un[0]))
+    recent = [l for a, l in earlier if a < 7]
+    older = [l for a, l in earlier if 7 <= a < 30]
+    if recent or older:
+        print("Уже было по этим номерам:")
+        for l in recent:
+            print("  " + l)
+        if older:
+            print("  ещё %d старше недели (db nb find <номер>)" % len(older))
+    return 0
+
+
+def cmd_note(argv):
+    space, _ = space_of_terminal()
+    d = nb_dir(space)
+    if not argv:
+        err('db nb note [номер] "вывод"')
+        return 2
+    qid = None
+    if re.match(r"^#?\d+$", argv[0]):
+        qid = int(argv[0].lstrip("#"))
+        argv = argv[1:]
+    text = " ".join(argv).strip()
+    if not text:
+        err("нужен текст вывода")
+        return 2
+    with Locked(d):
+        recs = read_nb(d)
+        qs = queries(recs)
+        if not qs:
+            err("в тетради этого спейса нет запросов")
+            return 1
+        q = next((x for x in qs if x["id"] == qid), None) if qid else qs[-1]
+        if q is None:
+            err("нет запроса #%s" % qid)
+            return 1
+        t = parse_ts(q["ts"])
+        if not re.match(r"^(на|as of)\s+\d", text, re.I) and t:
+            text = "на %s: %s" % (t.strftime("%H:%M") if t.date() == now().date() else t.strftime("%m-%d %H:%M"), text)
+        append(d, {"type": "note", "of": q["id"], "ts": now().isoformat(timespec="seconds"), "text": text})
+    write_state(space, d)
+    print("вывод к #%d записан: %s" % (q["id"], text))
+    return 0
+
+
+def resolve(spec, space):
+    """'7' -> (space, 7); 'sp…:3' -> (sp…, 3)."""
+    if ":" in spec:
+        sp, n = spec.rsplit(":", 1)
+        return sp, int(n.lstrip("#"))
+    return space, int(spec.lstrip("#"))
+
+
+def check_one(q):
+    """Compare the stored columns of the query's tables with the current ones; and the service's main commit."""
+    now_schema = schema(q["server"], q.get("db"), q.get("tables") or [])
+    changed = []
+    sql = (q.get("sql") or "").lower()
+    for t, old in (q.get("schema") or {}).items():
+        new = (now_schema.get(t) or {}).get("cols")
+        if new is None:
+            continue
+        if not new and old.get("cols"):
+            changed.append("нет таблицы %s" % t)
+            continue
+        for col, typ in (old.get("cols") or {}).items():
+            if col not in new:
+                changed.append("нет колонки %s" % col if col in sql else "нет колонки %s (в запросе не используется)" % col)
+            elif new[col] != typ:
+                changed.append("колонка %s: %s → %s" % (col, typ, new[col]))
+    changed.sort(key=lambda x: "не используется" in x)
+    code = None
+    c = q.get("commit")
+    if c and os.path.isdir(c.get("repo", "")):
+        r = subprocess.run(["git", "-C", c["repo"], "rev-list", "--count", "%s..%s" % (c["sha"], c["ref"])],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip() not in ("", "0"):
+            n = int(r.stdout.strip())
+            code = "код менялся: %d %s" % (n, plural(n, "коммит", "коммита", "коммитов"))
+    real_changes = [x for x in changed if "не используется" not in x]
+    return real_changes, changed, code
+
+
+def cmd_check(argv):
+    space, _ = space_of_terminal()
+    if not argv:
+        err("db nb check <номер|all|спейс:номер>")
+        return 2
+    targets = []
+    if argv[0] == "all":
+        d = nb_dir(space)
+        targets = [(space, q) for q in queries(read_nb(d)) if not q.get("rerun_of")]
+    else:
+        sp, n = resolve(argv[0], space)
+        q = next((x for x in queries(read_nb(nb_dir(sp))) if x["id"] == n), None)
+        if q is None:
+            err("нет запроса %s" % argv[0])
+            return 1
+        targets = [(sp, q)]
+    bad = 0
+    for sp, q in targets:
+        changes, all_changes, code = check_one(q)
+        d = nb_dir(sp)
+        with Locked(d):
+            append(d, {"type": "check", "of": q["id"], "ts": now().isoformat(timespec="seconds"), "changed": changes,
+                       "code": code})
+        word = ("схема поменялась %s: %s" % (fmt_day(now()), "; ".join(changes))) if changes else "схема ok"
+        if changes:
+            bad += 1
+        print("#%d %s%s" % (q["id"], word, (" · " + code) if code else ""))
+    return 1 if bad else 0
+
+
+def cmd_rerun(argv):
+    space, title = space_of_terminal()
+    show = "--show" in argv
+    force = "--force" in argv
+    sets = {}
+    rest = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--set" and i + 1 < len(argv):
+            k, _, v = argv[i + 1].partition("=")
+            sets[k] = v
+            i += 2
+            continue
+        if argv[i] not in ("--show", "--force"):
+            rest.append(argv[i])
+        i += 1
+    if not rest:
+        err("db nb rerun <номер|all|спейс:номер> [--set колонка=значение] [--show]")
+        return 2
+    if rest[0] == "all":
+        targets = [(space, q) for q in queries(read_nb(nb_dir(space))) if not q.get("rerun_of")]
+    elif rest[0].endswith(":all"):
+        sp = rest[0][:-4]
+        targets = [(sp, q) for q in queries(read_nb(nb_dir(sp))) if not q.get("rerun_of")]
+    else:
+        sp, n = resolve(rest[0], space)
+        q = next((x for x in queries(read_nb(nb_dir(sp))) if x["id"] == n), None)
+        if q is None:
+            err("нет запроса %s" % rest[0])
+            return 1
+        targets = [(sp, q)]
+    code = 0
+    for sp, q in targets:
+        changes, _, codew = check_one(q)
+        if changes and not force:
+            print("#%d схема поменялась %s: %s · запрос не повторён, сначала посмотри схему (db describe)" % (
+                q["id"], fmt_day(now()), "; ".join(changes)))
+            d = nb_dir(sp)
+            with Locked(d):
+                append(d, {"type": "check", "of": q["id"], "ts": now().isoformat(timespec="seconds"), "changed": changes, "code": codew})
+            code = 1
+            continue
+        params = dict(q.get("params") or {})
+        params.update(sets)
+        sql = unparametrize(q.get("sql_param") or q.get("sql"), params) if (sets or q.get("sql_param")) else q["sql"]
+        args = ["pg", q["server"]] + (["--db", q["db"]] if q.get("db") else []) + (q.get("flags") or []) + [sql]
+        r = real_db(args, timeout=300)
+        if r.returncode != 0:
+            sys.stderr.write(r.stderr)
+            print("#%d не выполнился" % q["id"])
+            code = 1
+            continue
+        rows, more = rows_of(r.stdout, r.stderr, "--json" in (q.get("flags") or []))
+        h = hashlib.sha256(r.stdout.encode()).hexdigest()[:16]
+        then = parse_ts(q["ts"])
+        same = h == q.get("hash") and not sets
+        ref = "%s:%d" % (sp, q["id"])
+        rec = record(space, title, q["server"], q.get("db"), sql, q.get("flags") or [], rows, more, h,
+                     rerun_of=ref if sp != space else str(q["id"]))
+        if same:
+            line = "то же, что %s" % (fmt_day(then) if then and then.date() != now().date() else then.strftime("%H:%M"))
+        else:
+            line = "тогда %s %s, сейчас %s · результат другой" % (q.get("rows"), plural(q.get("rows") or 0, "строка", "строки", "строк"), rows)
+        print("#%d → #%d %s%s" % (q["id"], rec, line, (" · " + codew) if codew else ""))
+        if show or not same:
+            sys.stdout.write(r.stdout)
+    return code
+
+
+def cmd_find(argv):
+    if not argv:
+        err("db nb find <номер|ключ|слово>")
+        return 2
+    term = " ".join(argv).strip().lower()
+    hits = []
+    for sp, d in all_notebooks():
+        recs = read_nb(d)
+        meta = meta_of(d)
+        notes = notes_by(recs)
+        for q in queries(recs):
+            blob = " ".join([json.dumps(q.get("params") or {}), q.get("sql") or "", meta.get("title") or "",
+                             " ".join(meta.get("keys") or []), " ".join(n["text"] for n in notes.get(q["id"], []))]).lower()
+            if term in blob:
+                t = parse_ts(q["ts"])
+                last = (notes.get(q["id"]) or [{}])[-1].get("text") or "без вывода"
+                what = next(("%s %s" % (k, v) for k, v in (q.get("params") or {}).items() if term in str(v).lower()), term)
+                hits.append((q["ts"], "%s · %s · «%s» · #%d %s · %s · %s" % (
+                    what, fmt_day(t) if t else "?", meta.get("title") or sp, q["id"],
+                    short_sql(q.get("sql") or "", q.get("tables") or []), last, fresh_word(q, recs, False))))
+    for _, l in sorted(hits, reverse=True)[:40]:
+        print(l)
+    if not hits:
+        print("ничего")
+    return 0
+
+
+def cmd_list(argv):
+    rows = []
+    for sp, d in all_notebooks():
+        recs = read_nb(d)
+        qs = queries(recs)
+        if not qs:
+            continue
+        notes = notes_by(recs)
+        rows.append((qs[-1]["ts"], "%s · «%s» · %d запр. · %d выв. · %s" % (
+            fmt_day(parse_ts(qs[-1]["ts"])), meta_of(d).get("title") or sp, len(qs),
+            sum(1 for q in qs if notes.get(q["id"])), sp)))
+    for _, l in sorted(rows, reverse=True):
+        print(l)
+    return 0
+
+
+def cmd_runbook(argv):
+    space, _ = space_of_terminal()
+    if len(argv) < 2:
+        err("db nb runbook <номер|спейс:номер> <тема>")
+        return 2
+    sp, n = resolve(argv[0], space)
+    q = next((x for x in queries(read_nb(nb_dir(sp))) if x["id"] == n), None)
+    if q is None:
+        err("нет запроса %s" % argv[0])
+        return 1
+    topic = re.sub(r"[^\w/.-]+", "_", argv[1]).strip("/")
+    if not topic.endswith(".sql"):
+        topic += ".sql"
+    path = os.path.join(os.path.expanduser(CFG["runbooks"]), topic)
+    changes, _, _ = check_one(q)
+    head = ["-- проверено %s на %s, схема %s" % (now().strftime("%m-%d"), q["server"], "ok" if not changes else "поменялась: " + "; ".join(changes)),
+            "-- herdr: server=%s%s" % (q["server"], (" db=%s" % q["db"]) if q.get("db") else "")]
+    if q.get("params"):
+        head.append("-- параметры: " + ", ".join("%s=%s" % kv for kv in q["params"].items()))
+    sql = q["sql"].strip().rstrip(";") + ";"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    exists = os.path.exists(path)
+    with open(path, "a") as fh:
+        fh.write(("\n" if exists else "") + "\n".join(head) + "\n" + sql + "\n")
+    print("%s %s" % ("дописано в" if exists else "сохранено в", path))
+    return 0
+
+
+def runbook_blocks(path):
+    """Blocks that start with '-- herdr: server=… db=…' up to the next such header."""
+    try:
+        text = open(path, errors="replace").read()
+    except OSError:
+        return []
+    out = []
+    parts = re.split(r"(?m)^-- herdr: (.*)$", text)
+    for i in range(1, len(parts), 2):
+        kv = dict(re.findall(r"(\w+)=(\S+)", parts[i]))
+        body = "\n".join(l for l in parts[i + 1].split("\n") if not l.strip().startswith("--")).strip()
+        for stmt in [s.strip() for s in body.split(";") if s.strip()][:1]:
+            out.append((kv.get("server"), kv.get("db"), stmt))
+    return out
+
+
+def cmd_nightly(argv):
+    """EXPLAIN (no ANALYZE: no data is read) every runbook query saved with a herdr header."""
+    root = os.path.expanduser(CFG["runbooks"])
+    st_path = os.path.join(BASE, ".runbooks.json")
+    st = load_json(st_path, {})
+    report = []
+    for path in glob.glob(os.path.join(root, "**", "*.sql"), recursive=True):
+        for k, (server, db, sql) in enumerate(runbook_blocks(path)):
+            if not server:
+                continue
+            key = "%s#%d" % (os.path.relpath(path, root), k + 1)
+            r = real_db(["explain", server] + (["--db", db] if db else []) + [sql], timeout=120)
+            if r.returncode == 0:
+                st[key] = {"ok": True, "ts": now().isoformat(timespec="seconds")}
+                continue
+            e = (r.stderr or r.stdout).strip().splitlines()
+            e = next((l for l in e if "ERROR" in l or "does not exist" in l), e[-1] if e else "ошибка")
+            m = re.search(r'column "?([\w.]+)"? does not exist', e) or re.search(r'relation "?([\w.]+)"? does not exist', e)
+            why = ("нет колонки %s" % m.group(1)) if m and "column" in m.group(0) else (("нет таблицы %s" % m.group(1)) if m else e[:120])
+            prev = st.get(key) or {}
+            since = prev.get("since") if not prev.get("ok") and prev.get("why") == why else now().strftime("%m-%d")
+            st[key] = {"ok": False, "why": why, "since": since, "ts": now().isoformat(timespec="seconds")}
+            text = "ранбук %s: %s (с %s)" % (key.replace("#1", ""), why, since)
+            report.append(text)
+            herdr_rules = shutil.which("herdr-rules") or os.path.join(HOME, ".local", "bin", "herdr-rules")
+            if os.path.exists(herdr_rules):
+                subprocess.run([sys.executable, "-I", herdr_rules, "queue-add", CFG["rules_world"], "--kind", "runbook",
+                                "--text", text, "--key", "runbook:%s:%s" % (key, why), "--source", "notebook"],
+                               capture_output=True, timeout=60)
+    write_json(st_path, st)
+    print(json.dumps({"checked": len(st), "broken": report}, ensure_ascii=False))
+    return 0
+
+
+# ---------------------------------------------------------------- the pass-through path
+
+def record(space, title, server, db, sql, flags, rows, more, h, rerun_of=None, cwd=None):
+    d = nb_dir(space)
+    cwd = cwd or os.getcwd()
+    tables = tables_of(sql)
+    sch = schema(server, db, tables)
+    sql_param, params = parametrize(sql)
+    with Locked(d):
+        recs = read_nb(d)
+        n = max([r.get("id", 0) for r in recs if r.get("type") == "query"] + [0]) + 1
+        rec = {"type": "query", "id": n, "ts": now().isoformat(timespec="seconds"), "server": server, "db": db,
+               "sql": sql, "sql_param": sql_param if params else None, "params": params, "flags": flags,
+               "rows": rows, "more": more, "hash": h, "tables": tables,
+               "schema": {t: v for t, v in sch.items()}, "commit": main_commit(cwd), "cwd": cwd,
+               "terminal": os.environ.get("HC_TERMINAL_ID")}
+        if rerun_of:
+            rec["rerun_of"] = rerun_of
+        append(d, rec)
+        meta = meta_of(d)
+        if not meta:
+            meta = {"space": space, "title": title, "created": rec["ts"]}
+        meta["title"] = title or meta.get("title")
+        meta["updated"] = rec["ts"]
+        keys = set(meta.get("keys") or []) | set(re.findall(CFG["key_pattern"], (title or "") + " " + cwd))
+        meta["keys"] = sorted(keys)
+        write_json(os.path.join(d, "meta.json"), meta)
+    write_state(space, d)
+    return n
+
+
+def passthrough_pg(args):
+    server, db, flags, sql = parse_pg(args[1:])
+    stdin_data = None
+    real_args = list(args)
+    if sql == "-":
+        stdin_data = sys.stdin.read()
+        sql = stdin_data
+    r = subprocess.run([REAL] + real_args, input=stdin_data, capture_output=True, text=True)
+    sys.stdout.write(r.stdout)
+    sys.stdout.flush()
+    sys.stderr.write(r.stderr)
+    if r.returncode != 0 or not server or not sql or os.environ.get("DB_NOTEBOOK") == "off":
+        return r.returncode
+    try:
+        rows, more = rows_of(r.stdout, r.stderr, "--json" in flags)
+        h = hashlib.sha256(r.stdout.encode()).hexdigest()[:16]
+        space, title = space_of_terminal()
+        n = record(space, title, server, db, sql.strip(), flags, rows, more, h)
+        err('запрос #%d записан; вывод: db nb note %d "…"' % (n, n))
+    except Exception as e:  # the notebook must never break the query
+        err("тетрадь: запрос не записан (%s)" % e)
+    return r.returncode
+
+
+NB = {"show": cmd_show, "note": cmd_note, "rerun": cmd_rerun, "check": cmd_check, "find": cmd_find,
+      "list": cmd_list, "runbook": cmd_runbook, "nightly": cmd_nightly}
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] == "nb":
+        sub = args[1] if len(args) > 1 else "show"
+        if sub in ("-h", "--help", "help") or sub not in NB:
+            print(__doc__)
+            return 0 if sub in ("-h", "--help", "help") else 2
+        return NB[sub](args[2:])
+    if args and args[0] == "pg":
+        return passthrough_pg(args)
+    if args and args[0] in ("-h", "--help", "help"):
+        r = subprocess.run([REAL] + args)
+        print("\nNotebook (this wrapper): db nb show | note | rerun | check | find | runbook | list. `db nb help` for more.")
+        return r.returncode
+    os.execv(REAL, [REAL] + args)
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

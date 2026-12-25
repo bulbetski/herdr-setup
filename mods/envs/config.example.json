@@ -1,0 +1,7 @@
+{
+  "machine": "work-laptop",
+  "root": "~/src/work",
+  "key_prefix": "PROJ",
+  "stage": "release-stage",
+  "world": "wb"
+}

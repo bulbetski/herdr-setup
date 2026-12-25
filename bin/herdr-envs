@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""herdr-envs: which task keys are in main, in the shared test branch and in the last prod tag of each service,
+from git only; plus the shared background fetch and the read-only copies of main («свежий main») it keeps.
+
+Settings: mods/envs/config.json (else config.example.json): machine (hc machine name, "" for here), root (the clones'
+folder), key_prefix (task keys look like PREFIX-123), stage (the shared test branch, e.g. release-stage), world.
+
+On the services' machine (a copy of this file in ~/.local/bin, run by its systemd timer every 10 minutes):
+  herdr-envs fetch [--force]   `git fetch --prune origin` (and tags, never overwriting a local one) in each clone under root (30 s each; clones with no work
+                               for 30 days only once an hour; nothing when the git host can't be reached), then
+                               <root>/.main/<repo>: a git worktree of origin/main (or master), detached, files read-only,
+                               moved only when origin/main moved. State: ~/.herdr/state/fetch.json.
+Anywhere (here it asks the machine through `hc exec`):
+  herdr-envs matrix [--json] [--cached]   services × main / stage / prod: keys of recent tasks in each, "+N без задачи"
+  herdr-envs --key KEY                    where one task is, a line per service: «billing: release-stage, не в main»
+  herdr-envs world                        (Mac timer) world-line item when the fetch is stale: env.json; caches matrix
+  herdr-envs install                      copy this file to the machine and set up its timer (herdr-fetch.timer)
+Read-only for code: fetch only moves remote-tracking refs; .main copies are never edited by hand.
+"""
+import calendar
+import json
+import os
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+APP = os.path.join(HOME, ".config/herdr-app")
+STATE = os.path.join(HOME, ".herdr/state")
+FETCH_STATE = os.path.join(STATE, "fetch.json")
+ACTIVE_DAYS = 30
+SLOW_EVERY = 3600
+LOG_DAYS = 180
+STALE = 3600
+
+
+def iso(ts=None):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts if ts is not None else time.time()))
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w") as h:
+        json.dump(data, h, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def load(path, default):
+    try:
+        with open(path) as h:
+            return json.load(h)
+    except (OSError, ValueError):
+        return default
+
+
+def git(repo, *args, timeout=60):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10", LC_ALL="C")
+    try:
+        r = subprocess.run(["git", "-C", repo] + list(args), capture_output=True, text=True, timeout=timeout, env=env)
+        return r.returncode, r.stdout, r.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout after %ds" % timeout
+
+
+# ---------- on the services' machine ----------
+
+def clones(root):
+    """Clones under root, one or two levels down; not worktrees, not links, not .main; with an origin."""
+    root = os.path.expanduser(root)
+    cands = []
+    for d1 in sorted(os.listdir(root)):
+        p = os.path.join(root, d1)
+        if d1.startswith(".") or not os.path.isdir(p) or os.path.islink(p):
+            continue
+        if os.path.isdir(os.path.join(p, ".git")):
+            cands.append(p)
+        elif not os.path.exists(os.path.join(p, ".git")):
+            for d2 in sorted(os.listdir(p)):
+                q = os.path.join(p, d2)
+                if not d2.startswith(".") and not os.path.islink(q) and os.path.isdir(os.path.join(q, ".git")):
+                    cands.append(q)
+    out = []
+    for c in cands:
+        code, url, _ = git(c, "remote", "get-url", "origin", timeout=10)
+        if code == 0 and url.strip():
+            out.append({"name": os.path.basename(c), "path": c, "url": url.strip()})
+    return out
+
+
+def main_ref(repo):
+    code, out, _ = git(repo, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD", timeout=10)
+    if code == 0 and out.strip():
+        return out.strip()
+    for b in ("origin/main", "origin/master"):
+        if git(repo, "rev-parse", "-q", "--verify", b, timeout=10)[0] == 0:
+            return b
+    return None
+
+
+def git_host(url):
+    m = re.match(r"^(?:ssh://)?(?:[^@/]+@)?([^:/]+)[:/]", url)
+    if not m:
+        return None, None
+    return m.group(1), 22 if not url.startswith("http") else 443
+
+
+def reachable(host, port):
+    try:
+        socket.create_connection((host, port), timeout=6).close()
+        return True
+    except OSError:
+        return False
+
+
+def last_work(c):
+    """Last time someone worked in a clone: its HEAD log, index, or any of its worktrees' HEAD logs."""
+    g = os.path.join(c["path"], ".git")
+    ts = [0]
+    for p in [os.path.join(g, "logs/HEAD"), os.path.join(g, "index")]:
+        try:
+            ts.append(os.path.getmtime(p))
+        except OSError:
+            pass
+    try:
+        for w in os.listdir(os.path.join(g, "worktrees")):
+            for p in ("logs/HEAD", "index"):
+                try:
+                    ts.append(os.path.getmtime(os.path.join(g, "worktrees", w, p)))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return max(ts)
+
+
+def set_writable(path, on):
+    """Files and folders of a .main copy writable or not (the .git link file stays as it is)."""
+    for root, dirs, files in os.walk(path):
+        for n in dirs + files:
+            p = os.path.join(root, n)
+            if os.path.islink(p) or (root == path and n == ".git"):
+                continue
+            try:
+                m = os.lstat(p).st_mode
+                os.chmod(p, (m | stat.S_IWUSR) if on else (m & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)))
+            except OSError:
+                pass
+    try:
+        m = os.stat(path).st_mode
+        os.chmod(path, (m | stat.S_IWUSR) if on else (m & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)))
+    except OSError:
+        pass
+
+
+MAIN_README = """# .main: read-only copies of main
+
+Each folder here is a copy of a service's origin/main (or master), as it is on the server: a git worktree of the clone
+next to it, detached, its files read-only. A timer refreshes them every 10 minutes after `git fetch`; the time of the last
+good fetch is in ~/.herdr/state/fetch.json. Read them to answer «как сейчас работает»; never edit, commit or switch
+branches here (writes fail on purpose). Task code is in the task's folder. For «exactly now» run `git fetch` yourself.
+"""
+
+
+def refresh_main(c, root, ref):
+    """Make or move <root>/.main/<name> to ref. Returns (moved, error)."""
+    d = os.path.join(root, ".main", c["name"])
+    code, sha, err = git(c["path"], "rev-parse", ref, timeout=10)
+    if code != 0:
+        return False, err
+    sha = sha.strip()
+    if not os.path.exists(os.path.join(d, ".git")):
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        if os.path.isdir(d) and os.listdir(d):
+            return False, "%s exists and is not a worktree" % d
+        code, _, err = git(c["path"], "worktree", "add", "--detach", "-f", d, sha, timeout=300)
+        if code != 0:
+            return False, err
+        set_writable(d, False)
+        return True, None
+    code, cur, _ = git(d, "rev-parse", "HEAD", timeout=10)
+    if code == 0 and cur.strip() == sha:
+        return False, None
+    set_writable(d, True)
+    try:
+        code, _, err = git(d, "checkout", "--detach", "-f", sha, timeout=300)
+        if code == 0:
+            git(d, "clean", "-fdq", timeout=60)
+    finally:
+        set_writable(d, False)
+    return code == 0, err if code != 0 else None
+
+
+def m_fetch(a):
+    root = os.path.expanduser(a["root"])
+    force = a.get("force")
+    st = load(FETCH_STATE, {})
+    repos = st.get("repos", {})
+    now = time.time()
+    cs = clones(root)
+    st["last_try"] = iso(now)
+    hosts = {git_host(c["url"]) for c in cs if git_host(c["url"])[0]}
+    down = [h for h, p in hosts if not reachable(h, p)]
+    if cs and len(down) == len(hosts):
+        st["error"] = "%s: не отвечает (VPN?)" % ", ".join(sorted(down))
+        st["error_at"] = iso(now)
+        write_json(FETCH_STATE, st)
+        return st
+    errors = []
+    try:
+        with open(os.path.join(root, ".main", "README.md"), "w") as h:
+            h.write(MAIN_README)
+    except OSError:
+        pass
+    for c in cs:
+        r = repos.get(c["name"], {})
+        active = now - last_work(c) < ACTIVE_DAYS * 86400
+        if not force and not active and now - (r.get("at") or 0) < SLOW_EVERY:
+            continue
+        code, _, err = git(c["path"], "fetch", "--prune", "--no-tags", "--quiet", "origin", timeout=30)
+        if code == 0:
+            # tags apart: a local tag that differs from the server's is kept (no --force), the rest still come
+            git(c["path"], "fetch", "--tags", "--quiet", "origin", timeout=30)
+        r = {"at": now, "ok": code == 0, "active": active}
+        if code != 0:
+            r["error"] = (err.splitlines() or [""])[-1][:200]
+            errors.append("%s: %s" % (c["name"], r["error"]))
+        ref = main_ref(c["path"])
+        if ref:
+            moved, merr = refresh_main(c, root, ref)
+            r["main"] = ref
+            if merr:
+                r["main_error"] = merr[:200]
+        repos[c["name"]] = r
+    st["repos"] = repos
+    if errors and len(errors) == len([c for c in cs if repos.get(c["name"], {}).get("at") == now]):
+        st["error"] = errors[0]
+        st["error_at"] = iso(now)
+    else:
+        st["last_ok"] = iso(now)
+        st["error"] = "; ".join(errors[:3]) or None
+    write_json(FETCH_STATE, st)
+    return st
+
+
+def keys_in(text, rx, prefix):
+    return {"%s-%s" % (prefix, m) for m in rx.findall(text or "")}
+
+
+def m_matrix(a):
+    """Per clone: main, stage, prod tag; keys of recent tasks in each; commits without a key."""
+    root = os.path.expanduser(a["root"])
+    prefix = a["key_prefix"]
+    stage = a.get("stage") or "release-stage"
+    rx = re.compile(r"(?<![A-Za-z0-9])%s-(\d+)" % re.escape(prefix), re.I)
+    out = []
+    since = "--since=%d.days" % LOG_DAYS
+    for c in clones(root):
+        p = c["path"]
+        mref = main_ref(p)
+        if not mref:
+            continue
+        has_stage = git(p, "rev-parse", "-q", "--verify", "origin/" + stage, timeout=10)[0] == 0
+        code, tags, _ = git(p, "tag", "--merged", mref, "--sort=-v:refname", timeout=20)
+        tag = next((t for t in tags.split() if re.match(r"^v?\d+(\.\d+)+$", t)), None)
+        refs = {"main": mref}
+        if has_stage:
+            refs["stage"] = "origin/" + stage
+        if tag:
+            refs["prod"] = tag
+        # keys of branches and messages, per ref
+        code, br, _ = git(p, "for-each-ref", "--format=%(refname:short)|%(committerdate:unix)", "refs/remotes/origin", timeout=20)
+        branches = []
+        for line in br.splitlines():
+            name, _, t = line.partition("|")
+            ks = keys_in(name, rx, prefix)
+            if ks and name not in ("origin/HEAD",):
+                branches.append({"name": name[len("origin/"):], "keys": ks, "at": int(t or 0)})
+        recent = set()
+        cut = time.time() - ACTIVE_DAYS * 86400
+        for b in branches:
+            if b["at"] >= cut:
+                recent |= b["keys"]
+        cells = {}
+        for col, ref in refs.items():
+            code, log, _ = git(p, "log", ref, since, "--format=%H%x1f%ct%x1f%an%x1f%s%x1f%b%x1e", timeout=60)
+            ks = set()
+            for rec in log.split("\x1e"):
+                f = rec.strip("\n").split("\x1f")
+                if len(f) < 5:
+                    continue
+                found = keys_in(f[3] + " " + f[4], rx, prefix)
+                ks |= found
+                if int(f[1] or 0) >= cut:
+                    recent |= found
+            code, merged, _ = git(p, "branch", "-r", "--merged", ref, timeout=30)
+            for name in merged.split():
+                ks |= keys_in(name, rx, prefix)
+            cells[col] = {"ref": ref, "keys": ks}
+        if tag:
+            code, d, _ = git(p, "log", "-1", "--format=%cI", tag, timeout=10)
+            cells["prod"]["date"] = d.strip()[:10]
+        # commits without a key: in stage but not in main, in main but not in the prod tag
+        def loose(rng):
+            code, log, _ = git(p, "log", rng, "--no-merges", "--format=%h%x1f%an%x1f%s%x1f%b%x1e", timeout=30)
+            outl = []
+            for rec in log.split("\x1e"):
+                f = rec.strip("\n").split("\x1f")
+                if len(f) >= 4 and not keys_in(f[2] + " " + f[3], rx, prefix):
+                    outl.append({"sha": f[0], "author": f[1], "subject": f[2][:120]})
+            return outl
+        if "stage" in cells:
+            cells["stage"]["loose"] = loose("%s..%s" % (mref, refs["stage"]))
+        if "prod" in cells:
+            cells["main"]["loose"] = loose("%s..%s" % (tag, mref))
+        code, mt, _ = git(p, "log", "-1", "--format=%cI", mref, timeout=10)
+        row = {"repo": c["name"], "main_ref": mref[len("origin/"):], "main_date": mt.strip()[:16], "branches": [], "cells": {}}
+        for col, cell in cells.items():
+            row["cells"][col] = {"ref": cell["ref"], "keys": sorted(cell["keys"] & recent, key=lambda k: -int(k.split("-")[-1])),
+                                 "all": sorted(cell["keys"], key=lambda k: -int(k.split("-")[-1]))[:400],
+                                 "loose": cell.get("loose", []), "date": cell.get("date")}
+        row["branches"] = [{"name": b["name"], "keys": sorted(b["keys"])} for b in branches if b["keys"] & recent]
+        row["recent"] = sorted(recent, key=lambda k: -int(k.split("-")[-1]))
+        out.append(row)
+    st = load(FETCH_STATE, {})
+    return {"updated": iso(), "fetch": {"last_ok": st.get("last_ok"), "error": st.get("error"), "error_at": st.get("error_at")},
+            "stage": stage, "repos": out}
+
+
+def m_fetch_state(_a):
+    return load(FETCH_STATE, {})
+
+
+MACHINE = {"fetch": m_fetch, "matrix": m_matrix, "fetch_state": m_fetch_state}
+
+
+# ---------- anywhere: settings and the machine ----------
+
+def config():
+    d = os.path.join(APP, "mods/envs")
+    for n in ("config.json", "config.example.json"):
+        c = load(os.path.join(d, n), None)
+        if c:
+            return c
+    return {"machine": "", "root": "~/src", "key_prefix": "PROJ", "stage": "release-stage", "world": "wb"}
+
+
+def on_machine(machine, fn, arg, timeout=600):
+    if not machine:
+        return MACHINE[fn](arg)
+    with open(os.path.abspath(__file__)) as h:
+        src = h.read()
+    hc = shutil.which("hc") or os.path.join(HOME, ".local/bin/hc")
+    r = subprocess.run([hc, "exec", "--on", machine, "-i", "python3", "-", "_m", fn, json.dumps(arg)],
+                       input=src, capture_output=True, text=True, timeout=timeout)
+    if r.returncode != 0:
+        raise SystemExit((r.stderr or r.stdout).strip()[-400:] or "%s on %s failed" % (fn, machine))
+    return json.loads(r.stdout)
+
+
+def matrix(conf, cached=False):
+    cache = os.path.join(STATE, "envs.json")
+    if cached:
+        c = load(cache, None)
+        if c:
+            return c
+    data = on_machine(conf.get("machine"), "matrix", conf)
+    write_json(cache, data)
+    return data
+
+
+def where(data, key, conf):
+    prefix = conf["key_prefix"]
+    m = re.search(r"(\d+)", key)
+    if not m:
+        return []
+    k = "%s-%s" % (prefix, m.group(1))
+    stage = data.get("stage") or "release-stage"
+    lines = []
+    for r in data.get("repos", []):
+        cells = r["cells"]
+        inn = {col: k in (cells.get(col, {}).get("all") or []) for col in ("main", "stage", "prod")}
+        br = [b["name"] for b in r.get("branches", []) if k in b["keys"]]
+        if not any(inn.values()) and not br:
+            continue
+        if inn["prod"]:
+            p = cells["prod"]
+            txt = "prod %s · %s" % (p["ref"], (p.get("date") or "")[5:])
+        elif inn["main"]:
+            txt = "main, не в prod" if "prod" in cells else "main"
+        elif inn["stage"]:
+            txt = "%s, не в main" % stage
+        else:
+            txt = "ветка %s, не влита" % br[0]
+        lines.append({"repo": r["repo"], "text": txt, "in": inn, "branches": br})
+    return lines
+
+
+def world(conf):
+    """env.json: one world-line item while the last good fetch is older than an hour; nothing when fresh."""
+    try:
+        st = on_machine(conf.get("machine"), "fetch_state", {}, timeout=60)
+    except SystemExit as e:
+        st = {"error": str(e)}
+    items = []
+    last = st.get("last_ok")
+    age = None
+    if last:
+        age = time.time() - calendar.timegm(time.strptime(last, "%Y-%m-%dT%H:%M:%SZ"))
+    if age is None or age > STALE:
+        hours = "давно" if age is None else ("%d ч" % (age // 3600) if age >= 3600 else "%d мин" % (age // 60))
+        why = st.get("error") or "таймер не запускался"
+        at = st.get("error_at") or st.get("last_try")
+        if at:
+            try:
+                local = time.localtime(calendar.timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ")))
+                why = "fetch не прошёл в %s: %s" % (time.strftime("%H:%M", local), why)
+            except ValueError:
+                pass
+        items.append({"id": "env:fetch", "world": conf.get("world") or "wb", "kind": "env", "text": "main %s" % hours,
+                      "detail": why, "level": "info", "action": None})
+    data = {"updated": iso(), "items": items,
+            "menu": [{"world": conf.get("world") or "wb", "text": "Окружения",
+                      "action": {"cmd": [shutil.which("herdr-app") or os.path.join(HOME, ".local/bin/herdr-app"), "do", "mod.open", '{"name":"envs"}']}}]}
+    write_json(os.path.join(STATE, "world-line.d/env.json"), data)
+    try:
+        matrix(conf)
+    except SystemExit:
+        pass
+    return data
+
+
+UNIT_SERVICE = """[Unit]
+Description=Herdr: git fetch of the work clones and their read-only .main copies
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.local/bin/herdr-envs fetch
+TimeoutStartSec=15min
+"""
+UNIT_TIMER = """[Unit]
+Description=Herdr: shared git fetch every 10 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def install(conf):
+    m = conf.get("machine")
+    hc = shutil.which("hc") or os.path.join(HOME, ".local/bin/hc")
+    with open(os.path.abspath(__file__)) as h:
+        src = h.read()
+    # the copy carries its settings: the machine runs it without the Mac's config folder
+    src = src.replace("\nINSTALLED = None\n", "\nINSTALLED = %r\n" % json.dumps(dict(conf, machine="")), 1)
+    files = {".local/bin/herdr-envs": src, ".config/systemd/user/herdr-fetch.service": UNIT_SERVICE, ".config/systemd/user/herdr-fetch.timer": UNIT_TIMER}
+    for path, text in files.items():
+        if m:
+            subprocess.run([hc, "file", "write", "--on", m, path], input=text, text=True, check=True, timeout=60)
+        else:
+            full = os.path.join(HOME, path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w") as h:
+                h.write(text)
+    sh = "chmod +x ~/.local/bin/herdr-envs && systemctl --user daemon-reload && systemctl --user enable --now herdr-fetch.timer && systemctl --user list-timers herdr-fetch.timer --no-pager"
+    r = subprocess.run(([hc, "exec", "--on", m] if m else []) + ["sh", "-c", sh], capture_output=True, text=True, timeout=120)
+    print(r.stdout + r.stderr)
+
+
+INSTALLED = None
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] == ["_m"]:
+        try:
+            print(json.dumps(MACHINE[a[1]](json.loads(a[2])), ensure_ascii=False))
+        except Exception as e:
+            sys.stderr.write("%s\n" % e)
+            sys.exit(1)
+        return
+    conf = json.loads(INSTALLED) if INSTALLED else config()
+    if a[:1] == ["fetch"]:
+        print(json.dumps(on_machine(conf.get("machine"), "fetch", dict(conf, force="--force" in a)), ensure_ascii=False, indent=1))
+    elif a[:1] == ["matrix"]:
+        data = matrix(conf, cached="--cached" in a)
+        if "--json" in a:
+            print(json.dumps(data, ensure_ascii=False))
+        else:
+            for r in data["repos"]:
+                cells = r["cells"]
+                bits = []
+                for col, name in (("main", r["main_ref"]), ("stage", data.get("stage")), ("prod", (cells.get("prod") or {}).get("ref"))):
+                    c = cells.get(col)
+                    if not c:
+                        continue
+                    s = "%s: %s" % (name, ", ".join(c["keys"][:6]) or "—")
+                    if c.get("loose"):
+                        s += " +%d без задачи" % len(c["loose"])
+                    bits.append(s)
+                print("%-28s %s" % (r["repo"], " | ".join(bits)))
+    elif a[:1] == ["--key"] and len(a) > 1 or a[:1] == ["where"] and len(a) > 1:
+        data = matrix(conf, cached="--cached" in a)
+        lines = where(data, a[1], conf)
+        if "--json" in a:
+            print(json.dumps(lines, ensure_ascii=False))
+        else:
+            print("\n".join("%s: %s" % (x["repo"], x["text"]) for x in lines) or "%s: нигде нет" % a[1])
+    elif a[:1] == ["world"]:
+        data = world(conf)
+        if sys.stdout.isatty():
+            print(json.dumps(data, ensure_ascii=False, indent=1))
+    elif a[:1] == ["install"]:
+        install(conf)
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main()

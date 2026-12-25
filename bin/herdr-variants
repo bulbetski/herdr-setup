@@ -1,0 +1,924 @@
+#!/usr/bin/env python3
+"""herdr-variants: a round of N design variants made in parallel by agents, then one board to pick from.
+
+  herdr-variants start --repo PATH --brief TEXT|FILE [--n 3] [--agents claude,codex] [--page /] [--base URL]
+                       [--mode lab|branch] [--main TERMINAL] [--json]
+      a round folder (~/.herdr/variants/<id>/: BRIEF.md, round.json, v<k>/TASK.md), one agent per variant in a
+      new space opened in the background (agents alternate as --agents lists them), and a watcher that builds the
+      board and puts «раунд …: N вариантов готовы» in the world line when every variant is done
+  herdr-variants more [ID] [--n 2]      more variants in the same round («ещё 2»)
+  herdr-variants ls [--json]            rounds, newest first
+  herdr-variants status [ID] [--json]   each variant's state: работает, ждёт ответа, стоит, готов, упал
+  herdr-variants board [ID] [--open]    shoot the variants, build the board (again), open it in the browser
+  herdr-variants pick N [ID] [--note T] [--keep]
+      take variant N. lab mode: the other variants' lab folders go to a tarball in ~/.backups and are removed, the
+      main agent (--main at start) gets «мой выбор» to move v<N> into production. branch mode: every variant's work
+      is committed on its own branch and v<N> is merged into the repo's current branch. Nothing is pushed.
+  herdr-variants close [ID]             close the round's space (its agents stop) and drop its world-line item
+  herdr-variants can PATH               how a round would run there, as JSON: {"mode", "kind", "lab"}
+
+ID defaults to the newest round of the git repo you are in, else the newest round.
+
+Modes. lab (the variant-review skill's way, default where the repo has a lab or is a static site): every agent
+works in the same working copy and owns only its lab folder: Next.js app/lab/<round>/v<k>/ and src/lab/<round>/v<k>/
+(page /lab/<round>/v<k> on the running dev server), a static site lab/<round>/v<k>/. branch: a git worktree per
+variant on branch variants/<id>/v<k>, for repos without a lab.
+
+Agents report by writing v<k>/DONE.json ({"label", "note"}). Shots and the side-by-side board come from the skill
+(~/.claude/skills/variant-review/scripts: shot.mjs, build_board.py); board/index.html shows one variant at a
+time, large, with arrows, a strip of thumbnails, a comment and «беру».
+"""
+import argparse
+import datetime
+import glob
+import html
+import http.server
+import json
+import os
+import re
+import shutil
+import signal
+import socketserver
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import urllib.request
+
+HOME = os.path.expanduser("~")
+APP = os.path.join(HOME, ".config/herdr-app")
+ROOT = os.path.join(HOME, ".herdr/variants")
+WORLD_LINE = os.path.join(HOME, ".herdr/state/world-line.d/variants.json")
+SKILL = os.path.join(HOME, ".claude/skills/variant-review")
+SCRIPTS = os.path.join(SKILL, "scripts")
+LADDER = ["Мелкая правка", "Заметная переделка", "Новый дизайн", "Смелый новый дизайн"]
+WATCH_EVERY = 20
+WATCH_FOR = 6 * 3600
+
+
+class Fail(Exception):
+    pass
+
+
+# ---------- small helpers ----------
+
+def now():
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def tool(name):
+    return shutil.which(name) or os.path.join(HOME, ".local/bin", name)
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.tmp%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as h:
+        json.dump(data, h, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as h:
+            return json.load(h)
+    except (OSError, ValueError):
+        return default
+
+
+def git(repo, *args, check=True):
+    r = subprocess.run(["git", "-C", repo] + list(args), capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise Fail("git %s: %s" % (" ".join(args), (r.stderr or r.stdout).strip()))
+    return r.stdout.strip()
+
+
+def toplevel(path):
+    r = subprocess.run(["git", "-C", path, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def app(cmd, **args):
+    r = subprocess.run([tool("herdr-app"), "do", cmd, json.dumps(args)], capture_output=True, text=True, timeout=60)
+    try:
+        out = json.loads(r.stdout or "{}")
+    except ValueError:
+        out = {"error": (r.stderr or r.stdout).strip()}
+    if r.returncode != 0 or (isinstance(out, dict) and out.get("error")):
+        raise Fail("%s: %s" % (cmd, out.get("error") if isinstance(out, dict) else r.stderr))
+    return out
+
+
+def spaces():
+    r = subprocess.run([tool("herdr-app"), "ls"], capture_output=True, text=True, timeout=30)
+    try:
+        return json.loads(r.stdout or "{}").get("spaces", [])
+    except ValueError:
+        return []
+
+
+def terminal(addr):
+    """The core's view of one terminal, or None when it is gone."""
+    r = subprocess.run([tool("hc"), "get", addr, "--json"], capture_output=True, text=True, timeout=20)
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return None
+
+
+def plural(n, one, few, many):
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+# ---------- where a round runs ----------
+
+def detect(repo):
+    """kind: next | static | other; lab: the repo already has a variant-review lab."""
+    pkg = read_json(os.path.join(repo, "package.json"), None)
+    deps = {}
+    if isinstance(pkg, dict):
+        deps.update(pkg.get("dependencies") or {})
+        deps.update(pkg.get("devDependencies") or {})
+    lab = any(os.path.isdir(os.path.join(repo, d)) for d in ("app/lab", "src/app/lab", "src/lab", "lab"))
+    if "next" in deps:
+        kind = "next"
+    elif pkg is None and os.path.exists(os.path.join(repo, "index.html")):
+        kind = "static"
+    else:
+        kind = "other"
+    mode = "lab" if kind in ("next", "static") else "branch"
+    return {"mode": mode, "kind": kind, "lab": lab}
+
+
+def owned(r, k):
+    """The folders variant k may write, relative to its working folder."""
+    seg = r["seg"]
+    if r["mode"] == "branch":
+        return ["(вся твоя рабочая копия %s, ветка %s)" % (variant_folder(r, k), branch_name(r, k))]
+    if r["kind"] == "next":
+        app_dir = "src/app" if os.path.isdir(os.path.join(r["repo"], "src/app")) else "app"
+        return ["%s/lab/%s/v%d/" % (app_dir, seg, k), "src/lab/%s/v%d/" % (seg, k)]
+    return ["lab/%s/v%d/" % (seg, k)]
+
+
+def branch_name(r, k):
+    return "variants/%s/v%d" % (r["id"], k)
+
+
+def variant_folder(r, k):
+    return os.path.join(r["dir"], "wt", "v%d" % k) if r["mode"] == "branch" else r["repo"]
+
+
+def variant_url(r, k):
+    """Where the variant is seen: a dev-server URL, a path under the static server, or None."""
+    if r["mode"] == "lab":
+        if r["kind"] == "next":
+            return "%s/lab/%s/v%d" % (r["base"].rstrip("/"), r["seg"], k)
+        return "/lab/%s/v%d/" % (r["seg"], k)
+    if r["kind"] == "static":
+        return r["page"]
+    return None
+
+
+def wrappers(repo):
+    """Agent commands for the repo's namespace in mods/tasks/config.json (its repos folder holds the repo)."""
+    conf = read_json(os.path.join(APP, "mods/tasks/config.json")) or read_json(os.path.join(APP, "mods/tasks/config.example.json")) or {}
+    best = None
+    for name, ns in (conf.get("namespaces") or {}).items():
+        if ns.get("machine"):
+            continue
+        root = os.path.realpath(os.path.expanduser(ns.get("repos") or ""))
+        if root and os.path.realpath(repo).startswith(root + os.sep) and (best is None or len(root) > len(best[0])):
+            best = (root, name, ns)
+    w = {"claude": "claude", "codex": "codex"}
+    ns_id = None
+    if best:
+        ns_id = best[1]
+        for a, p in (best[2].get("wrappers") or {}).items():
+            w[a] = os.path.expanduser(p)
+    return w, ns_id
+
+
+def world_of(repo, ns_id):
+    if os.path.realpath(repo).startswith(os.path.realpath(APP)):
+        return "hd"
+    return {"personal": "pe", "dd": "dd", "wb": "wb"}.get(ns_id or "", "pe")
+
+
+def agent_argv(agent, w):
+    if agent == "claude":
+        return [w["claude"], "--dangerously-skip-permissions"]
+    return [w["codex"], "--no-daemon", "--dangerously-bypass-approvals-and-sandbox"]
+
+
+# ---------- rounds ----------
+
+def round_dir(rid):
+    return os.path.join(ROOT, rid)
+
+
+def load(rid):
+    r = read_json(os.path.join(round_dir(rid), "round.json"))
+    if not r:
+        raise Fail("нет раунда %s (herdr-variants ls)" % rid)
+    return r
+
+
+def save(r):
+    write_json(os.path.join(r["dir"], "round.json"), r)
+
+
+def all_rounds():
+    out = []
+    for f in glob.glob(os.path.join(ROOT, "*", "round.json")):
+        r = read_json(f)
+        if r:
+            out.append(r)
+    return sorted(out, key=lambda r: r.get("created", ""), reverse=True)
+
+
+def resolve(rid):
+    if rid:
+        return load(rid)
+    rounds = all_rounds()
+    if not rounds:
+        raise Fail("раундов нет")
+    here = toplevel(os.getcwd())
+    for r in rounds:
+        if here and os.path.realpath(r["repo"]) == os.path.realpath(here):
+            return r
+    return rounds[0]
+
+
+def taste_files(repo):
+    pats = ["design/**/*taste*.md", "docs/**/*taste*.md", "*taste*.md"]
+    out = []
+    for p in pats:
+        out += glob.glob(os.path.join(repo, p), recursive=True)
+    return sorted(set(out))
+
+
+def brief_text(arg):
+    if arg and os.path.isfile(os.path.expanduser(arg)):
+        with open(os.path.expanduser(arg), encoding="utf-8") as h:
+            return h.read().strip()
+    return (arg or "").strip()
+
+
+def write_brief(r, text):
+    taste = taste_files(r["repo"])
+    rules = [
+        "Каждый вариант делает свой агент, параллельно с другими. У всех одна задача (выше), свой шаг лестницы и свои папки (в TASK.md варианта).",
+        "Пиши только в свои папки. Не трогай продакшн-компоненты, общие стили, конфиги и папки других вариантов. "
+        "Нужна общая правка: не делай её, напиши о ней в DONE.json (поле shared).",
+    ]
+    if r["mode"] == "lab":
+        rules.append("Все работают в одной рабочей копии. Не коммить, не пушь, не переключай ветку.")
+        if r["kind"] == "next":
+            rules.append("Dev-сервер уже работает на %s (его поднимает владелец). Не запускай и не останавливай его, не удаляй .next." % r["base"])
+            rules.append("Страница варианта показывает страницу целиком с твоим изменением: скопируй нужные компоненты в свою папку src/lab/… "
+                         "и меняй копию. Продакшн не должен импортировать из лаборатории; страница лаборатории отдаёт 404 в продакшне, как другие страницы /lab.")
+        else:
+            rules.append("Страница варианта это копия страницы %s со своим изменением в своей папке lab/…; ссылки на общие файлы "
+                         "(стили, картинки) делай относительными (../../../). Папка lab/ не выкладывается." % r["page"])
+    else:
+        rules.append("У тебя своя рабочая копия (git worktree) на своей ветке. Коммитить можно только в неё; не мёржи и не пушь.")
+    rules += [
+        "Лестница из скилла variant-review: от мелкой правки к смелому новому дизайну. Прочитай ~/.claude/skills/variant-review/SKILL.md, "
+        "разделы 2 и 8 (лестница, правила работы с владельцем), и примени impeccable, frontend-design и emil-design-eng вместе.",
+        "Тексты на языке сайта, коротко; ничего не прячь за кликом.",
+        "Владелец смотрит глазами: проверь свой вариант на 1440 и 390 (node ~/.claude/skills/variant-review/scripts/shot.mjs <url> <png> --width 1440 и --width 390), "
+        "поправь вылезающее по ширине, обрезанный текст, наложения.",
+        "Конец работы: файл DONE.json в папке своего варианта в раунде (путь в TASK.md). Без него раунд считает, что ты ещё работаешь.",
+    ]
+    lines = ["# Раунд вариантов %s" % r["id"], "", "Проект: %s" % r["repo"], "", "## Что меняем", "", text, "",
+             "## Правила раунда", ""] + ["- " + x for x in rules]
+    if taste:
+        lines += ["", "## Вкус владельца", "", "Прочитай и не повторяй отвергнутое:"] + ["- " + t for t in taste]
+    with open(os.path.join(r["dir"], "BRIEF.md"), "w", encoding="utf-8") as h:
+        h.write("\n".join(lines) + "\n")
+
+
+def ladder_step(k, n):
+    if n <= 1:
+        return LADDER[2]
+    i = round((k - 1) * (len(LADDER) - 1) / (n - 1))
+    return LADDER[i]
+
+
+def write_task(r, v):
+    k = v["n"]
+    vd = os.path.join(r["dir"], "v%d" % k)
+    os.makedirs(vd, exist_ok=True)
+    url = variant_url(r, k)
+    lines = ["# Вариант v%d (%s)" % (k, v["agent"]), "",
+             "Общая задача и правила: %s" % os.path.join(r["dir"], "BRIEF.md"), "",
+             "- Шаг лестницы: %s." % v["step"],
+             "- Рабочая папка: %s" % v["folder"],
+             "- Твои папки (пиши только в них): %s" % ", ".join(owned(r, k))]
+    if url and url.startswith("http"):
+        lines.append("- Страница варианта: %s" % url)
+    elif url:
+        lines.append("- Страница варианта: %s в рабочей папке (раунд снимает её через свой локальный сервер)" % url)
+    else:
+        lines.append("- Снимков раунд сам не сделает: положи shot-1440.png и shot-390.png страницы с вариантом в %s" % vd)
+    lines += ["", "Когда закончил, запиши %s:" % os.path.join(vd, "DONE.json"), "",
+              '```json\n{"label": "%s: <что изменено, 3-6 слов>", "note": "<1-2 предложения, почему так может быть лучше>", "shared": "<общая правка, если нужна, иначе пусто>"}\n```' % v["step"],
+              "", "Потом коротко ответь в чате: что сделал, где смотреть."]
+    with open(os.path.join(vd, "TASK.md"), "w", encoding="utf-8") as h:
+        h.write("\n".join(lines) + "\n")
+
+
+def new_id(repo):
+    base = "%s-%s" % (re.sub(r"[^A-Za-z0-9._-]", "-", os.path.basename(repo)), datetime.datetime.now().strftime("%m%d-%H%M"))
+    rid, i = base, 2
+    while os.path.exists(round_dir(rid)):
+        rid, i = "%s-%d" % (base, i), i + 1
+    return rid
+
+
+def launch(r, ks, agents):
+    """One agent per variant k: the first opens the round's space, the rest are tabs in it. Never takes focus."""
+    w, _ = wrappers(r["repo"])
+    have = {v["n"] for v in r["variants"]}
+    live = {s["id"] for s in spaces()}
+    if r.get("space") and r["space"] not in live:
+        r["space"] = None
+    for i, k in enumerate(ks):
+        if k in have:
+            continue
+        agent = agents[(k - 1) % len(agents)]
+        v = {"n": k, "agent": agent, "step": ladder_step(k, r["n"]), "folder": variant_folder(r, k),
+             "branch": branch_name(r, k) if r["mode"] == "branch" else None, "url": variant_url(r, k), "started": now()}
+        if r["mode"] == "branch":
+            os.makedirs(os.path.dirname(v["folder"]), exist_ok=True)
+            git(r["repo"], "worktree", "add", "-b", v["branch"], v["folder"], r["base_commit"])
+        else:
+            for p in owned(r, k):
+                os.makedirs(os.path.join(r["repo"], p), exist_ok=True)
+        write_task(r, v)
+        task = ("Ты делаешь вариант v%d в раунде вариантов %s. Прочитай %s и %s и действуй по ним."
+                % (k, r["id"], os.path.join(r["dir"], "BRIEF.md"), os.path.join(r["dir"], "v%d" % k, "TASK.md")))
+        args = {"folder": v["folder"], "argv": agent_argv(agent, w), "task": task, "focus": False}
+        tab_name = "v%d %s" % (k, agent)
+        if not r.get("space"):
+            out = app("space.new", name="варианты %s" % r["repo_name"], machine="", tab=tab_name, **args)
+            r["space"] = out["space"]
+        else:
+            out = app("tab.new", space=r["space"], name=tab_name, **args)
+        v["terminal"] = out["terminal"].split("/")[-1]
+        v["tab"] = out.get("tab")
+        r["variants"].append(v)
+        save(r)
+
+
+TRUST = [("Yes, I trust this folder", ["down", "enter"]), ("Trust and continue", ["enter"])]
+
+
+def unblock(r, wait=0):
+    """Answer the agents' «trust this folder?» question: the round made or was given these folders. Herdr delivers
+    the first message once the agent is ready, so nothing else is needed. wait: seconds to keep looking."""
+    end = time.time() + wait
+    pending = {v["terminal"] for v in r["variants"] if v.get("terminal")}
+    while pending:
+        for t in list(pending):
+            scr = subprocess.run([tool("hc"), "read", "--lines", "40", t], capture_output=True, text=True, timeout=20).stdout
+            hit = next((keys for text, keys in TRUST if text in scr), None)
+            if hit:
+                subprocess.run([tool("hc"), "keys", t] + hit, capture_output=True, timeout=20)
+                pending.discard(t)
+            elif re.search(r"esc to interrupt|bypass permissions|Ask Codex", scr):
+                pending.discard(t)
+        if time.time() >= end:
+            break
+        time.sleep(2)
+
+
+def spawn_watch(r):
+    if pid_alive(r.get("watch_pid")):
+        return
+    log = open(os.path.join(r["dir"], "watch.log"), "a")
+    p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "watch", r["id"]], stdin=subprocess.DEVNULL,
+                         stdout=log, stderr=log, start_new_session=True, cwd=r["dir"])
+    r["watch_pid"] = p.pid
+    save(r)
+
+
+def cmd_start(a):
+    repo = toplevel(os.path.expanduser(a.repo)) or os.path.realpath(os.path.expanduser(a.repo))
+    if not os.path.isdir(repo):
+        raise Fail("нет папки %s" % repo)
+    text = brief_text(a.brief)
+    if not text:
+        raise Fail("пустой бриф")
+    agents = [x.strip() for x in a.agents.split(",") if x.strip()]
+    for x in agents:
+        if x not in ("claude", "codex"):
+            raise Fail("--agents: claude или codex, не %r" % x)
+    d = detect(repo)
+    mode = a.mode or d["mode"]
+    if mode == "branch" and not toplevel(repo):
+        raise Fail("режим branch требует git-репозиторий")
+    if mode == "lab" and d["kind"] == "other":
+        raise Fail("лабораторию умею для Next.js и статического сайта; здесь используй --mode branch")
+    _, ns_id = wrappers(repo)
+    rid = new_id(repo)
+    r = {"id": rid, "repo": repo, "repo_name": os.path.basename(repo), "dir": round_dir(rid), "mode": mode,
+         "kind": d["kind"], "seg": "vr-" + rid[len(re.sub(r"[^A-Za-z0-9._-]", "-", os.path.basename(repo))) + 1:],
+         "base": a.base or ("http://localhost:3000" if d["kind"] == "next" else ""), "page": a.page,
+         "n": a.n, "agents": agents, "world": world_of(repo, ns_id), "main": a.main, "created": now(),
+         "base_commit": git(repo, "rev-parse", "HEAD") if toplevel(repo) else None,
+         "branch_at_start": git(repo, "rev-parse", "--abbrev-ref", "HEAD", check=False) if toplevel(repo) else None,
+         "space": None, "variants": [], "board": None, "picked": None, "closed": None}
+    os.makedirs(r["dir"], exist_ok=True)
+    with open(os.path.join(r["dir"], "BRIEF.source.md"), "w", encoding="utf-8") as h:
+        h.write(text + "\n")
+    write_brief(r, text)
+    save(r)
+    launch(r, list(range(1, a.n + 1)), agents)
+    unblock(r, wait=60)
+    spawn_watch(r)
+    out = {"id": rid, "dir": r["dir"], "space": r["space"], "mode": mode,
+           "variants": [{"n": v["n"], "agent": v["agent"], "terminal": v["terminal"], "url": v["url"]} for v in r["variants"]]}
+    if a.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print("раунд %s: %d %s в пространстве «варианты %s», %s" % (rid, a.n, plural(a.n, "агент", "агента", "агентов"), r["repo_name"], r["dir"]))
+
+
+def cmd_more(a):
+    r = resolve(a.id)
+    if r.get("picked") or r.get("closed"):
+        raise Fail("раунд %s уже закрыт" % r["id"])
+    start = max([v["n"] for v in r["variants"]] or [0]) + 1
+    ks = list(range(start, start + a.n))
+    r["n"] = max(r["n"], ks[-1])
+    r["board"] = None
+    save(r)
+    launch(r, ks, r["agents"])
+    unblock(load(r["id"]), wait=60)
+    drop_world_item(r["id"])
+    r = load(r["id"])
+    r.pop("watch_pid", None)
+    spawn_watch(r)
+    print("раунд %s: ещё %d (%s)" % (r["id"], a.n, ", ".join("v%d" % k for k in ks)))
+
+
+# ---------- state ----------
+
+def variant_state(r, v):
+    done = read_json(os.path.join(r["dir"], "v%d" % v["n"], "DONE.json"))
+    if done is not None:
+        return "готов", done
+    t = terminal(v.get("terminal") or "")
+    if not t or t.get("state") == "finished":
+        return "упал", None
+    st = t.get("status")
+    if isinstance(st, dict):
+        st = st.get("state")
+    if st == "working":
+        return "работает", None
+    if st == "blocked":
+        return "ждёт ответа", None
+    if st == "error":
+        return "упал", None
+    return "стоит", None
+
+
+def states(r):
+    return [(v,) + variant_state(r, v) for v in r["variants"]]
+
+
+def finished(rows):
+    """All variants are done or dead, and at least one is done."""
+    return rows and all(s in ("готов", "упал") for _, s, _ in rows) and any(s == "готов" for _, s, _ in rows)
+
+
+def cmd_status(a):
+    r = resolve(a.id)
+    rows = states(r)
+    if finished(rows) and not r.get("board") and not r.get("picked"):
+        build_board(r, rows)
+        r = load(r["id"])
+    if a.json:
+        print(json.dumps({"id": r["id"], "space": r["space"], "board": r.get("board"), "picked": r.get("picked"),
+                          "variants": [{"n": v["n"], "agent": v["agent"], "terminal": v.get("terminal"), "state": s,
+                                        "label": (d or {}).get("label")} for v, s, d in rows]}, ensure_ascii=False))
+        return
+    print("%s  %s  %s" % (r["id"], r["repo"], "выбран v%d" % r["picked"]["n"] if r.get("picked") else ""))
+    for v, s, d in rows:
+        print("  v%d %-6s %-11s %s" % (v["n"], v["agent"], s, (d or {}).get("label") or ""))
+    if r.get("board"):
+        print("  доска: %s" % r["board"]["focus"])
+
+
+def cmd_ls(a):
+    rows = []
+    for r in all_rounds():
+        st = states(r) if not (r.get("picked") or r.get("closed")) else []
+        ready = sum(1 for _, s, _ in st if s == "готов")
+        word = ("выбран v%d" % r["picked"]["n"]) if r.get("picked") else "закрыт" if r.get("closed") else \
+            "доска готова" if r.get("board") else "%d из %d готовы" % (ready, len(r["variants"]))
+        rows.append({"id": r["id"], "repo": r["repo"], "mode": r["mode"], "n": len(r["variants"]), "state": word,
+                     "board": (r.get("board") or {}).get("focus"), "created": r["created"]})
+    if a.json:
+        print(json.dumps(rows, ensure_ascii=False))
+        return
+    for x in rows:
+        print("%-32s %-6s %-14s %s" % (x["id"], x["mode"], x["state"], x["repo"]))
+
+
+def cmd_watch(a):
+    r = load(a.id)
+    end = time.time() + WATCH_FOR
+    while time.time() < end:
+        r = load(a.id)
+        if r.get("picked") or r.get("closed"):
+            return
+        rows = states(r)
+        if finished(rows):
+            build_board(r, rows)
+            return
+        if any(s == "ждёт ответа" for _, s, _ in rows):
+            unblock(r)
+        time.sleep(WATCH_EVERY)
+    rows = states(load(a.id))
+    if any(s == "готов" for _, s, _ in rows):
+        build_board(load(a.id), rows)
+
+
+# ---------- board ----------
+
+def playwright_env():
+    env = dict(os.environ)
+    if env.get("PLAYWRIGHT_PATH"):
+        return env
+    # ~/.cache may not be ours on macOS, so the skill's default folder can fail there: keep it in ~/Library/Caches.
+    own = os.path.join(HOME, "Library/Caches" if sys.platform == "darwin" else ".cache", "variant-review-pw")
+    cands = [os.path.join(own, "node_modules/playwright"), os.path.join(HOME, ".cache/variant-review-pw/node_modules/playwright")]
+    g = subprocess.run(["npm", "root", "-g"], capture_output=True, text=True)
+    if g.returncode == 0 and g.stdout.strip():
+        cands.append(os.path.join(g.stdout.strip(), "playwright"))
+    for c in cands:
+        if os.path.exists(os.path.join(c, "index.mjs")):
+            env["PLAYWRIGHT_PATH"] = c
+            return env
+    out = subprocess.run(["bash", os.path.join(SCRIPTS, "setup-playwright.sh"), own], capture_output=True, text=True)
+    m = re.search(r"PLAYWRIGHT_PATH=(\S+)", out.stdout)
+    if m:
+        env["PLAYWRIGHT_PATH"] = m.group(1)
+    return env
+
+
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+def serve(folder):
+    """A static server for one folder on a free local port; returns (server, base URL)."""
+    handler = lambda *x, **kw: Quiet(*x, directory=folder, **kw)
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, "http://127.0.0.1:%d" % srv.server_address[1]
+
+
+def reachable(url):
+    try:
+        urllib.request.urlopen(url, timeout=5)
+        return True
+    except Exception as e:
+        return getattr(e, "code", None) is not None
+
+
+def shoot(url, out, width, env):
+    r = subprocess.run(["node", os.path.join(SCRIPTS, "shot.mjs"), url, out, "--width", str(width)],
+                       capture_output=True, text=True, env=env, timeout=300)
+    if r.returncode != 0 or not os.path.exists(out):
+        sys.stderr.write("shot %s @%s: %s\n" % (url, width, (r.stderr or r.stdout).strip()[-300:]))
+        return False
+    return True
+
+
+def build_board(r, rows=None, open_it=False):
+    rows = rows or states(r)
+    shots = os.path.join(r["dir"], "shots")
+    block = os.path.join(shots, r["id"], "page")
+    os.makedirs(block, exist_ok=True)
+    env = playwright_env()
+    servers, notes = [], []
+
+    def base_for(folder):
+        if r["kind"] != "static":
+            return r["base"]
+        srv, base = serve(folder)
+        servers.append(srv)
+        return base
+
+    meta, live = [], {}
+    try:
+        targets = [("current", r["repo"], r["page"] if r["kind"] == "static" else (r["base"].rstrip("/") + r["page"] if r["base"] else None), "Сейчас", "Как есть до раунда.")]
+        for v, s, d in rows:
+            if s != "готов":
+                continue
+            targets.append(("v%d" % v["n"], v["folder"], v["url"], (d or {}).get("label") or "v%d" % v["n"],
+                            "%s · %s" % (v["agent"], (d or {}).get("note") or "")))
+        for vid, folder, url, label, note in targets:
+            own = os.path.join(r["dir"], vid)
+            png, mob = os.path.join(block, vid + ".png"), os.path.join(block, vid + "@390.png")
+            if os.path.exists(os.path.join(own, "shot-1440.png")):
+                shutil.copyfile(os.path.join(own, "shot-1440.png"), png)
+                if os.path.exists(os.path.join(own, "shot-390.png")):
+                    shutil.copyfile(os.path.join(own, "shot-390.png"), mob)
+            elif url:
+                full = url if url.startswith("http") else base_for(folder) + url
+                if not reachable(full):
+                    notes.append("%s не открывается (%s)" % (vid, full))
+                    continue
+                if not shoot(full, png, 1440, env):
+                    notes.append("%s: снимок не вышел" % vid)
+                    continue
+                shoot(full, mob, 390, env)
+                live[vid] = full if url.startswith("http") else "file://" + os.path.join(folder, url.lstrip("/"), "index.html" if url.endswith("/") else "")
+            else:
+                notes.append("%s: нет снимков" % vid)
+                continue
+            meta.append({"id": vid, "label": label, "note": note, "file": vid + ".png"})
+    finally:
+        for s in servers:
+            s.shutdown()
+    write_json(os.path.join(block, "meta.json"), meta)
+    out_dir = os.path.join(r["dir"], "board")
+    if os.path.isdir(out_dir):
+        shutil.rmtree(out_dir)
+    title = "Раунд вариантов: %s" % r["repo_name"]
+    subprocess.run([sys.executable, os.path.join(SCRIPTS, "build_board.py"), "--shots", shots, "--out-dir", out_dir,
+                    "--out", "all.html", "--key", "herdr-variants-" + r["id"], "--title", title, "--base", "LIVE",
+                    "--lab-prefix", "", "%s:page:%s" % (r["id"], "; ".join(notes))], check=True, capture_output=True)
+    allp = os.path.join(out_dir, "all.html")
+    with open(allp, encoding="utf-8") as h:
+        doc = h.read()
+    for m in meta:
+        doc = doc.replace('href="LIVE/%s/page#%s"' % (r["id"], m["id"]), 'href="%s"' % html.escape(live.get(m["id"], "#")))
+    with open(allp, "w", encoding="utf-8") as h:
+        h.write(doc)
+    focus = os.path.join(out_dir, "index.html")
+    with open(focus, "w", encoding="utf-8") as h:
+        h.write(focus_html(r, meta, live, notes))
+    ready = sum(1 for _, s, _ in rows if s == "готов")
+    r["board"] = {"focus": focus, "all": allp, "built": now(), "ready": ready, "notes": notes}
+    save(r)
+    put_world_item(r, ready, len(rows))
+    if open_it:
+        subprocess.run(["open", focus])
+    return r["board"]
+
+
+FOCUS = r'''<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>__TITLE__</title><style>
+:root{--bg:#f3f2ee;--ink:#141414;--mute:#6b6b6b;--line:#dcdad3;--pick:#8fb800}*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:14px/1.45 -apple-system,Inter,system-ui,sans-serif}
+body{display:flex;flex-direction:column}
+.top{display:flex;align-items:center;gap:14px;padding:10px 18px;border-bottom:1px solid var(--line);background:#fff}
+.top b{font-size:15px}.top .meta{flex:1;min-width:0;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+button{font:inherit;border:1px solid var(--line);background:#fff;border-radius:8px;padding:6px 12px;cursor:pointer;color:var(--ink)}
+button.on{border-color:var(--ink);background:var(--ink);color:#fff}
+.main{flex:1;display:flex;min-height:0}
+.view{flex:1;overflow:auto;display:flex;justify-content:center;align-items:flex-start;padding:16px;position:relative}
+.view img{max-width:100%;height:auto;box-shadow:0 0 0 1px var(--line)}.view img.mob{max-width:420px}
+.side{width:300px;border-left:1px solid var(--line);background:#fff;padding:14px;display:flex;flex-direction:column;gap:10px}
+.side .lbl{font-weight:600;font-size:15px}.side .note{color:var(--mute)}
+textarea{width:100%;min-height:120px;border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit;background:#fafaf8}
+.strip{display:flex;gap:8px;padding:8px 18px;border-top:1px solid var(--line);background:#fff;overflow-x:auto}
+.strip a{flex:0 0 auto;width:120px;cursor:pointer;color:var(--mute);text-decoration:none;font-size:12px}
+.strip a img{width:120px;height:72px;object-fit:cover;object-position:top;display:block;border:1px solid var(--line);border-radius:6px}
+.strip a.cur{color:var(--ink)}.strip a.cur img{border:2px solid var(--ink)}.strip a.took img{outline:2px solid var(--pick)}
+.hint{color:var(--mute);font-size:12px}#toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--ink);color:#fff;padding:8px 14px;border-radius:8px;display:none}
+</style></head><body>
+<div class="top"><b>__TITLE__</b><span class="meta" id="meta"></span><button id="prev">‹</button><span id="pos"></span><button id="next">›</button><button id="mob">Телефон (M)</button><a id="all" href="all.html" class="hint">все рядом</a><button id="copy">Скопировать мой выбор</button></div>
+<div class="main"><div class="view"><img id="img" alt=""></div>
+<div class="side"><div class="lbl" id="lbl"></div><div class="note" id="note"></div><a id="live" class="hint" target="_blank">живой вариант</a>
+<button id="take">беру</button><textarea id="cmt" placeholder="Что нравится, что нет"></textarea><div class="hint">Стрелки листают, M телефон. Выбор и комментарии хранятся в этом браузере.<span id="cmdl"> Взять вариант в работу: <code id="cmd"></code></span></div>__NOTES__</div></div>
+<div class="strip" id="strip"></div><div id="toast">Скопировано</div>
+<script>
+const V=__DATA__,K=__KEY__,RID=__RID__,TITLE=__TITLE_JS__;let st={};try{st=JSON.parse(localStorage.getItem(K)||'{}')}catch(e){}
+const save=()=>{try{localStorage.setItem(K,JSON.stringify(st))}catch(e){}};let ix=0,mob=false;const $=id=>document.getElementById(id);
+V.forEach((v,i)=>{const a=document.createElement('a');a.innerHTML='<img src="'+v.img+'" alt=""><span>'+v.id+'</span>';a.onclick=()=>{ix=i;show()};$('strip').appendChild(a)});
+function show(){const v=V[ix];const m=mob&&v.mob;$('img').src=m?v.mob:v.img;$('img').className=m?'mob':'';$('lbl').textContent=v.id+' · '+v.label;$('note').textContent=v.note;
+$('meta').textContent=v.label;$('pos').textContent=(ix+1)+' / '+V.length;$('mob').className=mob?'on':'';$('live').href=v.live||'#';$('live').style.display=v.live?'':'none';
+$('cmt').value=st[v.id]||'';$('take').className=st.pick===v.id?'on':'';$('take').textContent=st.pick===v.id?'беру ✓':'беру';$('cmdl').style.display=v.id==='current'?'none':'';$('cmd').textContent='herdr-variants pick '+v.id.slice(1)+' '+RID;
+[...$('strip').children].forEach((a,i)=>{a.className=(i===ix?'cur ':'')+(st.pick===V[i].id?'took':'')});$('strip').children[ix].scrollIntoView({inline:'nearest',block:'nearest'})}
+$('cmt').oninput=()=>{st[V[ix].id]=$('cmt').value;save()};$('take').onclick=()=>{st.pick=st.pick===V[ix].id?null:V[ix].id;save();show()};
+const go=d=>{ix=(ix+d+V.length)%V.length;show()};$('prev').onclick=()=>go(-1);$('next').onclick=()=>go(1);$('mob').onclick=()=>{mob=!mob;show()};
+document.addEventListener('keydown',e=>{if(e.target.tagName==='TEXTAREA')return;if(e.key==='ArrowRight')go(1);else if(e.key==='ArrowLeft')go(-1);else if('mMьЬ'.includes(e.key)){mob=!mob;show()}});
+$('copy').onclick=()=>{const L=[TITLE+' ('+RID+')',''];if(st.pick)L.push('беру: '+st.pick+(st.pick!=='current'?'  (herdr-variants pick '+st.pick.slice(1)+' '+RID+')':''));V.forEach(v=>{if(st[v.id])L.push(v.id+': '+st[v.id])});
+const t=L.join('\n').trim();navigator.clipboard.writeText(t).then(()=>{$('toast').style.display='block';setTimeout(()=>$('toast').style.display='none',1600)},()=>prompt('Скопируйте:',t))};
+show();
+</script></body></html>'''
+
+
+def focus_html(r, meta, live, notes):
+    stem = "img/all/%s/page/" % r["id"]
+    data = []
+    for m in meta:
+        mob = os.path.join(r["dir"], "board", stem, m["id"] + "@390.png")
+        data.append({"id": m["id"], "label": m["label"], "note": m["note"], "img": stem + m["file"],
+                     "mob": stem + m["id"] + "@390.png" if os.path.exists(mob) else "", "live": live.get(m["id"], "")})
+    title = "Раунд вариантов: %s" % r["repo_name"]
+    nt = "".join('<div class="hint">%s</div>' % html.escape(n) for n in notes)
+    return (FOCUS.replace("__DATA__", json.dumps(data, ensure_ascii=False)).replace("__KEY__", json.dumps("herdr-variants-focus-" + r["id"]))
+            .replace("__RID__", json.dumps(r["id"])).replace("__TITLE_JS__", json.dumps(title, ensure_ascii=False))
+            .replace("__NOTES__", nt).replace("__TITLE__", html.escape(title)))
+
+
+def cmd_board(a):
+    r = resolve(a.id)
+    b = build_board(r, open_it=a.open)
+    print("доска: %s%s" % (b["focus"], ("  (" + "; ".join(b["notes"]) + ")") if b["notes"] else ""))
+
+
+# ---------- world line ----------
+
+def put_world_item(r, ready, total):
+    word = "%d %s %s" % (ready, plural(ready, "вариант", "варианта", "вариантов"), plural(ready, "готов", "готовы", "готовы"))
+    if ready < total:
+        word = "%d из %d готовы" % (ready, total)
+    item = {"id": "variants:" + r["id"], "world": r["world"], "kind": "alert",
+            "text": "раунд %s: %s" % (r["repo_name"], word),
+            "action": {"cmd": [os.path.abspath(__file__), "board", r["id"], "--open"]}, "level": "attention"}
+    d = read_json(WORLD_LINE, {}) or {}
+    items = [x for x in d.get("items", []) if x.get("id") != item["id"]] + [item]
+    write_json(WORLD_LINE, {"updated": now(), "items": items})
+
+
+def drop_world_item(rid):
+    d = read_json(WORLD_LINE)
+    if not d:
+        return
+    items = [x for x in d.get("items", []) if x.get("id") != "variants:" + rid]
+    write_json(WORLD_LINE, {"updated": now(), "items": items})
+
+
+# ---------- pick and close ----------
+
+def stop_watch(r):
+    if pid_alive(r.get("watch_pid")):
+        try:
+            os.kill(int(r["watch_pid"]), signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def cmd_pick(a):
+    r = resolve(a.id)
+    if r.get("picked"):
+        raise Fail("в раунде %s уже выбран v%d" % (r["id"], r["picked"]["n"]))
+    v = next((x for x in r["variants"] if x["n"] == a.n), None)
+    if not v:
+        raise Fail("в раунде %s нет v%d" % (r["id"], a.n))
+    done = read_json(os.path.join(r["dir"], "v%d" % a.n, "DONE.json")) or {}
+    label = done.get("label") or "v%d" % a.n
+    stamp = datetime.datetime.now().strftime("%F-%H%M%S")
+    report = {"n": a.n, "at": now(), "label": label, "note": a.note or ""}
+    if r["mode"] == "branch":
+        if git(r["repo"], "status", "--porcelain", "--untracked-files=no"):
+            raise Fail("в %s есть незакоммиченные правки: закоммить или спрячь их, потом pick" % r["repo"])
+        for x in r["variants"]:
+            wt = x["folder"]
+            if os.path.isdir(wt) and git(wt, "status", "--porcelain"):
+                d = read_json(os.path.join(r["dir"], "v%d" % x["n"], "DONE.json")) or {}
+                git(wt, "add", "-A")
+                git(wt, "commit", "-q", "-m", ("variant v%d of round %s: %s" % (x["n"], r["id"], d.get("label") or "")).lower().strip(": "))
+        target = git(r["repo"], "rev-parse", "--abbrev-ref", "HEAD")
+        m = subprocess.run(["git", "-C", r["repo"], "merge", "--no-ff", "-m",
+                            ("take variant v%d of round %s" % (a.n, r["id"])).lower(), v["branch"]], capture_output=True, text=True)
+        if m.returncode != 0:
+            subprocess.run(["git", "-C", r["repo"], "merge", "--abort"], capture_output=True)
+            raise Fail("слияние %s в %s не вышло, отменено: %s" % (v["branch"], target, (m.stderr or m.stdout).strip()[-300:]))
+        for x in r["variants"]:
+            if os.path.isdir(x["folder"]):
+                git(r["repo"], "worktree", "remove", "--force", x["folder"], check=False)
+        report.update({"merged_into": target, "branches": [x["branch"] for x in r["variants"]]})
+        msg = "v%d слита в %s (не запушено); ветки вариантов остались: %s" % (a.n, target, ", ".join(x["branch"] for x in r["variants"]))
+    else:
+        others = [p for x in r["variants"] if x["n"] != a.n and not a.keep for p in owned(r, x["n"])]
+        others = [p for p in others if os.path.exists(os.path.join(r["repo"], p))]
+        if others:
+            os.makedirs(os.path.join(HOME, ".backups"), exist_ok=True)
+            tar = os.path.join(HOME, ".backups", "%s-lab-%s-before-pick-%s.tar.gz" % (r["repo_name"], r["seg"], stamp))
+            with tarfile.open(tar, "w:gz") as t:
+                for p in others:
+                    t.add(os.path.join(r["repo"], p), arcname=p)
+            for p in others:
+                shutil.rmtree(os.path.join(r["repo"], p))
+            report["backup"] = tar
+        keep = owned(r, a.n)
+        handoff = ("Владелец выбрал вариант v%d в раунде %s: «%s». Он в %s. %sПеренеси его в продакшн по шаблону «Integration agent» "
+                   "из ~/.claude/skills/variant-review/references/agent-brief-template.md: продакшн не импортирует из лаборатории, "
+                   "меняй только то, что меняет вариант. Доска: %s" % (a.n, r["id"], label, ", ".join(keep),
+                                                                       ("Комментарий: %s. " % a.note) if a.note else "",
+                                                                       (r.get("board") or {}).get("focus", "")))
+        with open(os.path.join(r["dir"], "PICK.md"), "w", encoding="utf-8") as h:
+            h.write(handoff + "\n")
+        sent = False
+        if r.get("main") and not a.no_send:
+            sent = subprocess.run([tool("hc"), "send", r["main"], handoff], capture_output=True).returncode == 0
+        report["sent_to"] = r["main"] if sent else None
+        msg = "v%d взят: %s. %s" % (a.n, ", ".join(keep),
+                                     ("Главному агенту %s ушло «мой выбор»." % r["main"]) if sent else "Текст для главного агента: %s." % os.path.join(r["dir"], "PICK.md"))
+        if report.get("backup"):
+            msg += " Остальные варианты убраны, копия: %s" % report["backup"]
+    r["picked"] = report
+    save(r)
+    stop_watch(r)
+    drop_world_item(r["id"])
+    print(msg)
+
+
+def cmd_close(a):
+    r = resolve(a.id)
+    stop_watch(r)
+    if r.get("space") and r["space"] in {s["id"] for s in spaces()}:
+        app("space.close", id=r["space"], confirmed=True)
+    if r["mode"] == "branch" and not r.get("picked"):
+        for x in r["variants"]:
+            wt = x["folder"]
+            if os.path.isdir(wt):
+                if git(wt, "status", "--porcelain", check=False):
+                    git(wt, "add", "-A", check=False)
+                    git(wt, "commit", "-q", "-m", ("variant v%d of round %s (closed)" % (x["n"], r["id"])).lower(), check=False)
+                git(r["repo"], "worktree", "remove", "--force", wt, check=False)
+    r["closed"] = now()
+    save(r)
+    drop_world_item(r["id"])
+    print("раунд %s закрыт%s" % (r["id"], "; ветки вариантов остались" if r["mode"] == "branch" else ""))
+
+
+def cmd_can(a):
+    repo = toplevel(os.path.expanduser(a.path)) or os.path.realpath(os.path.expanduser(a.path))
+    print(json.dumps(dict(detect(repo), repo=repo), ensure_ascii=False))
+
+
+def main():
+    p = argparse.ArgumentParser(prog="herdr-variants", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("start")
+    s.add_argument("--repo", required=True)
+    s.add_argument("--brief", required=True, help="text, or a file with it")
+    s.add_argument("--n", type=int, default=3)
+    s.add_argument("--agents", default="claude,codex")
+    s.add_argument("--page", default="/", help="the page the round changes (for «Сейчас» and static copies)")
+    s.add_argument("--base", default="", help="dev server, default http://localhost:3000 for Next.js")
+    s.add_argument("--mode", choices=["lab", "branch"])
+    s.add_argument("--main", help="terminal of the main agent: «мой выбор» goes to it on pick")
+    s.add_argument("--json", action="store_true")
+    m = sub.add_parser("more")
+    m.add_argument("id", nargs="?")
+    m.add_argument("--n", type=int, default=2)
+    l = sub.add_parser("ls")
+    l.add_argument("--json", action="store_true")
+    st = sub.add_parser("status")
+    st.add_argument("id", nargs="?")
+    st.add_argument("--json", action="store_true")
+    w = sub.add_parser("watch")
+    w.add_argument("id")
+    b = sub.add_parser("board")
+    b.add_argument("id", nargs="?")
+    b.add_argument("--open", action="store_true")
+    pk = sub.add_parser("pick")
+    pk.add_argument("n", type=lambda x: int(x.lstrip("v")))
+    pk.add_argument("id", nargs="?")
+    pk.add_argument("--note", default="")
+    pk.add_argument("--keep", action="store_true", help="lab mode: keep the other variants' folders")
+    pk.add_argument("--no-send", action="store_true", help="lab mode: don't send «мой выбор» to the main agent")
+    c = sub.add_parser("close")
+    c.add_argument("id", nargs="?")
+    cn = sub.add_parser("can")
+    cn.add_argument("path")
+    a = p.parse_args()
+    if a.cmd == "start" and not 1 <= a.n <= 10:
+        p.error("--n: 1..10 (variant-review: ten agents at most)")
+    try:
+        globals()["cmd_" + a.cmd](a)
+    except Fail as e:
+        sys.stderr.write("herdr-variants: %s\n" % e)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

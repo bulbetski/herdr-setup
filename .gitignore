@@ -1,0 +1,63 @@
+# Herdr's own: its manual, API types and the mods/layouts it ships (replaced on every start)
+/AGENTS.md
+*.d.ts
+jsconfig.json
+/mods/agents/
+/mods/changes/
+/mods/confirm/
+/mods/files/
+/mods/help/
+/mods/machine-add/
+/mods/menu/
+/mods/new-menu/
+/mods/pane/
+/mods/peek/
+/mods/picker/
+/mods/prompt/
+/mods/sheet-pane/
+/mods/sheet-side/
+/mods/sheet-tabs/
+/mods/spaces/
+/mods/tabs/
+/mods/terminals-bar/
+/mods/terminals-pane/
+/mods/toast/
+/mods/win98/
+/mods/workspace-chrome/
+/mods/workspace-status/
+/mods/worktree/
+/layouts/main.json
+/layouts/terminals.json
+/layouts/win98.*
+/layouts/.*
+/themes/win98.json
+/icons/
+/frame/
+# State and caches the window writes while it runs
+/data/
+/shared.json
+/view.json
+/window.json
+/seen.json
+/installed.json
+/update-notes*
+*.sock
+.cache/
+.DS_Store
+# This machine only, never in the public repo: personal settings, and mods that are not ours to publish
+# or are tied to private work and tools (devflow, worklog). They are versioned in the
+# private overlay repo .git-private (see CLAUDE.md).
+/.git-private/
+/README.local.md
+/programs.json
+/modes.json
+/mods/tasks/config.json
+/mods/proxy-status/config.json
+/mods/envs/config.json
+/mods/setup-map/machines/
+/mods/devflow/
+/mods/worklog/
+/lab/
+/herdr-shot.png
+__pycache__/
+.agents-root

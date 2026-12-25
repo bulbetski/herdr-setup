@@ -1,0 +1,310 @@
+{
+  "default_preset": "solo",
+  "youtrack": {
+    "ns": "",
+    "board": "",
+    "env": "~/.config/youtrack-cli/.env",
+    "fields": {
+      "state": "State",
+      "dev": "Assignee",
+      "test": "",
+      "priority": "Priority",
+      "type": "Type",
+      "stage": "",
+      "products": ""
+    },
+    "done": [
+      "Fixed",
+      "Verified",
+      "Done",
+      "Won't fix",
+      "Duplicate",
+      "Obsolete"
+    ],
+    "products": {}
+  },
+  "open_with": [
+    {
+      "domains": [
+        "corp.example.com"
+      ],
+      "run": "~/.local/bin/ssh-browser"
+    }
+  ],
+  "models": {
+    "claude": [
+      "fable",
+      "opus",
+      "sonnet",
+      "haiku"
+    ],
+    "codex": [
+      "gpt-6.2-sol",
+      "gpt-6.2-astra",
+      "gpt-6.1-sol",
+      "gpt-6.1-terra",
+      "gpt-6-luna"
+    ]
+  },
+  "namespaces": {
+    "work": {
+      "label": "Work",
+      "machine": "",
+      "repos": "~/src/work",
+      "tasks": "~/src/work/.tasks",
+      "wrappers": {
+        "claude": "claude",
+        "codex": "codex"
+      },
+      "docs": {
+        "clone": "docs",
+        "always": [
+          "README.md"
+        ],
+        "per_repo": "services/{repo}.md",
+        "per_product": {}
+      },
+      "roles": {
+        "impl": "claude",
+        "review": "codex",
+        "qa": "claude"
+      },
+      "map": "~/src/work/AGENTS.md",
+      "cards": "~/worklog/work/cards.md"
+    },
+    "personal": {
+      "label": "Personal",
+      "machine": "",
+      "repos": "~/src/personal",
+      "tasks": "~/src/personal/.tasks",
+      "wrappers": {
+        "claude": "claude",
+        "codex": "codex"
+      },
+      "roles": {
+        "impl": "claude",
+        "review": "claude",
+        "qa": "claude"
+      },
+      "map": "~/src/personal/AGENTS.md",
+      "cards": "~/worklog/personal/cards.md"
+    }
+  },
+  "presets": {
+    "solo": {
+      "label": "Один исполнитель",
+      "roles": [
+        "impl"
+      ],
+      "flow": "flow-solo.md",
+      "about": "один исполнитель"
+    },
+    "pair": {
+      "label": "С ревьюером",
+      "roles": [
+        "impl",
+        "review"
+      ],
+      "flow": "flow-pair.md",
+      "about": "исполнитель и ревьюер: ревью по кругу, пока нет замечаний"
+    },
+    "trio": {
+      "label": "С ревьюером и тестировщиком",
+      "roles": [
+        "impl",
+        "review",
+        "qa"
+      ],
+      "flow": "flow-trio.md",
+      "about": "исполнитель, ревьюер и тестировщик: план тестов, ревью, прогон"
+    }
+  },
+  "flow": {
+    "prompts": {
+      "commit": "Доведи текущую работу по задаче до коммита: прогони сборку и тесты затронутого и закоммить в каждом репозитории задачи ({repos}). Не пушь. Коротко отчитайся: что закоммичено, прошли ли тесты.",
+      "check": "Проверка запросами. Подними сервисы задачи локально так, как это описано в репозитории (README, Makefile, docker-compose, .env.example). Запросы для проверки лежат в {dir}/requests.http (сейчас: {requests}). Если файла нет, составь его по эндпоинтам, которые меняет задача (git diff origin/{base}...HEAD), с крайними случаями: пустые и неверные параметры, граничные значения, отсутствующие данные. Прогони все запросы и покажи мне каждый запрос и ответ: статус и тело (длинное обрежь), токены и секреты в заголовках замаскируй. Потом допиши в конец {task} раздел «## Проверка»: первой строкой «Проверено: <date '+%Y-%m-%d %H:%M'>, коммиты: <репо>@<короткий хеш HEAD>, …», дальше коротко запросы, ответы и вывод. Если поднять сервис нельзя (нет базы, нет доступа), напиши это в разделе и скажи, чего не хватает. Код не меняй и не коммить, пока я не скажу; requests.http не коммить.",
+      "behind": "Ветка задачи отстаёт: {behind}. Подтяни эту ветку в ветку задачи так, как принято в репозитории: git fetch, потом rebase на неё; если ветка задачи уже запушена или по ней открыт MR, вместо rebase merge, без force-push. Разреши конфликты, прогони сборку и тесты затронутого, закоммить. Не пушь. Коротко отчитайся: что подтянул, были ли конфликты, прошли ли тесты.",
+      "summary": "Задачу закрывают. Допиши в конец {task} раздел «## Итог» (если он уже есть, замени его новым): 3-5 строк: что сделано, MR или коммиты, какие решения приняты, за чем последить после выкладки. Больше ничего не делай. Когда допишешь, ответь одним словом «итог записан».",
+      "work-prod": "Я набрал prod в панели задачи. Сам ничего не выкатывай и не тегай. Подготовь выкладку: по каждому репозиторию задачи ({repos}) покажи, что уедет (коммиты от последнего тега до origin/{base}), есть ли миграции и что проверить после.",
+      "personal-main": "Закоммить незакоммиченное по задаче, если оно есть. Потом в каждом репозитории задачи с изменениями ({repos}): запушь ветку, влей её в {base} и запушь {base}. Это моя прямая команда. Деплой не смотри.",
+      "personal-server": "Я набрал prod в панели задачи: это моя команда выкатить задачу на сервер. Задеплой так, как деплой описан в репозитории (DEPLOY.md, README, deploy/, Makefile); если описания нет, ничего не делай и спроси меня. После деплоя проверь, что сервис отвечает, и допиши в конец {task} раздел «## Сервер»: первой строкой «Выкачено: <date '+%Y-%m-%d %H:%M'>, коммиты: <репо>@<короткий хеш>», дальше как проверил.",
+      "fix": "Остановка «{stop}» задачи не пройдена: {note}. Разберись, в чём дело, исправь в ветке задачи, прогони сборку и тесты затронутого и закоммить в репозиториях задачи ({repos}). Не пушь. Коротко отчитайся: что было не так и что исправил.",
+      "review-fix": "По MR задачи есть замечания ревью: {note}. MR: {mrs}. Прочитай открытые треды (только чтение: на GitLab `glab api projects/<проект, через %2F>/merge_requests/<номер>/discussions`, на GitHub `gh pr view <номер> --comments`), исправь в ветке задачи, прогони сборку и тесты затронутого, закоммить. Не пушь, в GitLab и GitHub ничего не пиши и треды не закрывай. Отчитайся по каждому треду: что сделал или почему не согласен.",
+      "stage-conflict": "Ветка задачи не вливается в {ref} без конфликтов: {conflicts}. Подготовь слияние, ничего не пуша. В каждом таком репозитории: git fetch; git -C <worktree задачи> worktree add --detach {dir}/.stage/<репозиторий> origin/{ref}; там git merge --no-ff <HEAD ветки задачи> -m \"{msg}\"; разреши конфликты так, чтобы работало и наше, и то, что уже есть в {ref} (номера миграций не должны совпасть), прогони сборку и тесты затронутого, закоммить слияние. Не пушь: в {ref} пушит панель задачи кнопкой «Выкатить на {ref}», она возьмёт твоё слияние из .stage. Отчитайся: что конфликтовало и как разрешил."
+    },
+    "work": {
+      "stops": [
+        {
+          "id": "branch",
+          "label": "ветка",
+          "kind": "commits"
+        },
+        {
+          "id": "check",
+          "label": "проверка",
+          "kind": "section",
+          "section": "Проверка",
+          "skippable": true
+        },
+        {
+          "id": "mr",
+          "label": "MR",
+          "kind": "mr"
+        },
+        {
+          "id": "review",
+          "label": "ревью",
+          "kind": "review"
+        },
+        {
+          "id": "release",
+          "label": "release",
+          "kind": "ref",
+          "ref": "release",
+          "tested": true
+        },
+        {
+          "id": "main",
+          "label": "main",
+          "kind": "ref",
+          "ref": "{base}",
+          "mr_merged": true
+        },
+        {
+          "id": "prod",
+          "label": "prod",
+          "kind": "ref",
+          "ref": "tag",
+          "confirm": "prod"
+        }
+      ],
+      "ship": {
+        "from": "tag",
+        "to": "origin/{base}"
+      },
+      "behind": "behind",
+      "steps": [
+        {
+          "stop": "branch",
+          "label": "закоммитить",
+          "action": "prompt",
+          "prompt": "commit"
+        },
+        {
+          "stop": "check",
+          "label": "проверка запросами",
+          "action": "prompt",
+          "prompt": "check",
+          "failed": {
+            "label": "исправить после проверки",
+            "prompt": "fix"
+          }
+        },
+        {
+          "stop": "mr",
+          "label": "открыть MR",
+          "action": "mr",
+          "progress": {
+            "label": "запушить ветку в MR",
+            "action": "push"
+          }
+        },
+        {
+          "stop": "review",
+          "label": "открыть MR",
+          "action": "open_mr",
+          "failed": {
+            "label": "исправить замечания ревью",
+            "action": "prompt",
+            "prompt": "review-fix"
+          }
+        },
+        {
+          "stop": "release",
+          "label": "выкатить на release",
+          "action": "stage",
+          "progress": {
+            "label": "тест на release: отметить",
+            "action": "menu"
+          },
+          "failed": {
+            "label": "исправить после теста",
+            "action": "prompt",
+            "prompt": "fix"
+          }
+        },
+        {
+          "stop": "main",
+          "label": "влить MR в main",
+          "action": "merge"
+        },
+        {
+          "stop": "prod",
+          "label": "подготовить выкладку в prod",
+          "action": "prompt",
+          "prompt": "work-prod"
+        }
+      ]
+    },
+    "personal": {
+      "stops": [
+        {
+          "id": "branch",
+          "label": "ветка",
+          "kind": "commits"
+        },
+        {
+          "id": "check",
+          "label": "проверка",
+          "kind": "section",
+          "section": "Проверка",
+          "skippable": true
+        },
+        {
+          "id": "main",
+          "label": "main",
+          "kind": "ref",
+          "ref": "{base}"
+        },
+        {
+          "id": "server",
+          "label": "сервер",
+          "kind": "section",
+          "section": "Сервер",
+          "confirm": "prod"
+        }
+      ],
+      "behind": "behind",
+      "steps": [
+        {
+          "stop": "branch",
+          "label": "закоммитить",
+          "action": "prompt",
+          "prompt": "commit"
+        },
+        {
+          "stop": "check",
+          "label": "проверка запросами",
+          "action": "prompt",
+          "prompt": "check",
+          "failed": {
+            "label": "исправить после проверки",
+            "prompt": "fix"
+          }
+        },
+        {
+          "stop": "main",
+          "label": "main",
+          "action": "prompt",
+          "prompt": "personal-main"
+        },
+        {
+          "stop": "server",
+          "label": "на сервер",
+          "action": "prompt",
+          "prompt": "personal-server"
+        }
+      ]
+    }
+  }
+}

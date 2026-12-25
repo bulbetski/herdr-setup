@@ -1,0 +1,1095 @@
+#!/usr/bin/env python3
+"""herdr-sessions: one reader for the session files of Claude Code and Codex.
+
+Claude keeps a conversation in ~/.claude/projects/<folder>/<id>.jsonl, Codex in ~/.codex/sessions/Y/M/D/rollout-*.jsonl.
+This script reads both and gives the same events for either:
+
+  {"t": ISO time, "agent": "claude|codex", "session": id, "cwd": folder, "kind": KIND, ...}
+  kind human       a message the person typed: "text"
+  kind tool        a tool call: "tool" (Bash, Read, Edit, exec_command, apply_patch...), "call" (its id), "cmd" (a shell
+                   command, if any), "op" (run|read|edit|search|other), "paths" (files it names)
+  kind result      a tool call's result: "call", "exit" (when known), "error" (true when it failed), "text" (first 400 chars)
+  kind usage       tokens of one model reply: "model", "input", "cached", "output"
+  kind reply       the agent's text to the person: "text" (first 400 chars)
+
+  herdr-sessions files [--since 2h] [--agent claude|codex] [--cwd PREFIX]   sessions changed since then, newest first
+  herdr-sessions events (--session ID | --file PATH) [--since 30m] [--kinds tool,human] [--tail BYTES] [--full]
+  herdr-sessions recent [--since 2h] [--cwd PREFIX] [--kinds ...]           events of every session changed since then
+  herdr-sessions live                       hc terminals here that run an agent, with their session file
+  herdr-sessions pulse [--write]            a word per working agent: «тихо 9м», «по кругу», «ждёт команду: go test»
+  herdr-sessions seen --dir TASK_DIR        a task's materials (context/, TASK.md links) its agents never opened
+  herdr-sessions coverage --root TASKS      seen for every open task under a tasks folder
+  herdr-sessions active [--since 7d] [--root PREFIX]...   last activity per folder (for «пока тебя не было»)
+  herdr-sessions test                       the parser's tests on sample lines of both programs
+
+  --on MACHINE (before the command) runs it on an hc machine: this file is piped to `hc exec --on MACHINE python3 -`.
+Output is JSON (events: one JSON object per line). Python 3.9+, standard library only. Never writes to session files.
+"""
+import glob
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+STATE = os.path.join(HOME, ".herdr/state")
+CLAUDE_PROJECTS = os.path.join(HOME, ".claude/projects")
+CODEX_SESSIONS = os.path.join(HOME, ".codex/sessions")
+
+
+# ---------- small helpers ----------
+
+def iso(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def parse_t(s):
+    """ISO time (with Z or offset, maybe fractional) to epoch seconds; None when unreadable."""
+    if not s:
+        return None
+    if isinstance(s, (int, float)):
+        return s / 1000.0 if s > 1e11 else float(s)
+    m = re.match(r"(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(?:\.\d+)?(Z|[+-]\d\d:?\d\d)?$", s.strip())
+    if not m:
+        return None
+    import calendar
+    y, mo, d, h, mi, se, tz = m.groups()
+    t = calendar.timegm((int(y), int(mo), int(d), int(h), int(mi), int(se)))
+    if tz and tz != "Z":
+        sign = 1 if tz[0] == "+" else -1
+        tz = tz[1:].replace(":", "")
+        t -= sign * (int(tz[:2]) * 3600 + int(tz[2:]) * 60)
+    return float(t)
+
+
+def since_arg(s):
+    """'2h', '30m', '7d', '90s' or an ISO time to epoch seconds."""
+    if not s:
+        return 0.0
+    m = re.match(r"^(\d+(?:\.\d+)?)([smhd])$", s)
+    if m:
+        return time.time() - float(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+    t = parse_t(s)
+    if t is None:
+        raise SystemExit("bad time: %s" % s)
+    return t
+
+
+def short(s, n=400):
+    s = s or ""
+    return s if len(s) <= n else s[:n] + "…"
+
+
+def text_of(c):
+    """Text of a message content: a string, or a list of {type: text|input_text|output_text, text}."""
+    if isinstance(c, str):
+        return c
+    out = []
+    for x in c if isinstance(c, list) else []:
+        if isinstance(x, dict) and x.get("type") in ("text", "input_text", "output_text") and x.get("text"):
+            out.append(x["text"])
+        elif isinstance(x, str):
+            out.append(x)
+    return "\n".join(out)
+
+
+def write_json(path, data):
+    """Atomic write: a temp file next to it, then rename."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w") as h:
+        json.dump(data, h, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+# ---------- what a shell command does ----------
+
+READERS = {"cat", "less", "more", "head", "tail", "sed", "nl", "bat", "view", "awk", "jq", "yq", "wc", "file", "strings", "od", "xxd"}
+SEARCHERS = {"rg", "grep", "egrep", "fgrep", "ag", "ack", "find", "fd", "ls", "tree", "git"}
+EDITORS = {"tee", "cp", "mv", "rm", "touch", "mkdir", "patch", "truncate", "chmod", "ln"}
+PATHISH = re.compile(r"^(?:~|\.{1,2})?/?[\w@.+-]+(?:/[\w@.+ -]*)*(?:\.\w+)?$")
+
+
+def split_cmd(cmd):
+    """The simple commands of a shell line: split on ; && || | and newlines, each one a word list."""
+    out = []
+    for part in re.split(r"\s*(?:&&|\|\||;|\||\n)\s*", cmd or ""):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            words = shlex.split(part, comments=True)
+        except ValueError:
+            words = part.split()
+        while words and re.match(r"^\w+=", words[0]):
+            words = words[1:]
+        while words and words[0] in ("sudo", "env", "time", "nohup", "exec", "command", "builtin", "xargs"):
+            words = words[1:]
+        if words:
+            out.append(words)
+    return out
+
+
+RANK = {"run": 0, "search": 1, "read": 2, "edit": 3}
+
+
+def cmd_paths(cmd):
+    """(op, paths) of a shell command: files it reads, searches or changes. Only words that look like paths.
+    op is the strongest of its parts: edit > read > search > run (a reader in a pipe with no file is not a read)."""
+    op, paths = "run", []
+
+    def bump(o):
+        return o if RANK[o] > RANK[op] else op
+
+    for words in split_cmd(cmd):
+        name = os.path.basename(words[0])
+        args = [w for w in words[1:] if not w.startswith("-")]
+        if name in READERS:
+            if name in ("sed", "awk", "jq", "yq") and args:
+                args = args[1:]  # the script
+            got = [a for a in args if PATHISH.match(a) and ("/" in a or "." in a)]
+            if got:
+                op = bump("read")
+                paths += got
+        elif name in SEARCHERS:
+            if name == "git":
+                continue
+            if name in ("rg", "grep", "egrep", "fgrep", "ag", "ack") and args:
+                args = args[1:]  # the pattern
+            op = bump("search")
+            paths += [a for a in args if PATHISH.match(a) and ("/" in a or "." in a)]
+        elif name in EDITORS:
+            op = bump("edit")
+            paths += [a for a in args if PATHISH.match(a)]
+    for m in re.finditer(r"(?<![0-9&])>>?\s*([^\s;&|<>]+)", cmd or ""):
+        if m.group(1) not in ("/dev/null", "&1", "&2"):
+            op = bump("edit")
+            paths.append(m.group(1))
+    seen, out = set(), []
+    for p in paths:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return op, out
+
+
+PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.M)
+
+
+# ---------- Claude ----------
+
+CLAUDE_EDIT = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+CLAUDE_READ = {"Read", "NotebookRead"}
+CLAUDE_SEARCH = {"Grep", "Glob", "LS"}
+
+
+def claude_tool(name, inp):
+    inp = inp if isinstance(inp, dict) else {}
+    ev = {"tool": name}
+    if name == "Bash":
+        ev["cmd"] = inp.get("command", "")
+        ev["op"], ev["paths"] = cmd_paths(ev["cmd"])
+    elif name in CLAUDE_READ:
+        ev["op"], ev["paths"] = "read", [inp.get("file_path") or inp.get("notebook_path") or ""]
+    elif name in CLAUDE_EDIT:
+        ev["op"], ev["paths"] = "edit", [inp.get("file_path") or inp.get("notebook_path") or ""]
+    elif name in CLAUDE_SEARCH:
+        ev["op"], ev["paths"] = "search", [p for p in [inp.get("path")] if p]
+        ev["cmd"] = "%s %s" % (name, inp.get("pattern", ""))
+    else:
+        ev["op"], ev["paths"] = "other", []
+    ev["paths"] = [p for p in ev["paths"] if p]
+    return ev
+
+
+def claude_events(o, sid=None):
+    """Events of one line of a Claude session file."""
+    t = o.get("type")
+    base = {"t": o.get("timestamp"), "agent": "claude", "session": o.get("sessionId") or sid, "cwd": o.get("cwd")}
+    if o.get("isSidechain"):
+        base["side"] = True
+    out = []
+    if t == "user":
+        m = o.get("message") or {}
+        c = m.get("content")
+        origin = o.get("origin") or {}
+        if isinstance(c, list) and any(isinstance(x, dict) and x.get("type") == "tool_result" for x in c):
+            for x in c:
+                if isinstance(x, dict) and x.get("type") == "tool_result":
+                    txt = text_of(x.get("content"))
+                    out.append(dict(base, kind="result", call=x.get("tool_use_id"), error=bool(x.get("is_error")), text=short(txt)))
+            return out
+        txt = text_of(c)
+        human = origin.get("kind") == "human" if origin else (not o.get("isMeta") and txt and not txt.lstrip().startswith("<"))
+        if human and txt and not o.get("isSidechain"):
+            out.append(dict(base, kind="human", text=short(txt, 4000)))
+    elif t == "assistant":
+        m = o.get("message") or {}
+        for x in m.get("content") or []:
+            if not isinstance(x, dict):
+                continue
+            if x.get("type") == "tool_use":
+                out.append(dict(base, kind="tool", call=x.get("id"), **claude_tool(x.get("name"), x.get("input"))))
+            elif x.get("type") == "text" and x.get("text"):
+                out.append(dict(base, kind="reply", text=short(x["text"])))
+        u = m.get("usage")
+        if isinstance(u, dict) and (u.get("output_tokens") or u.get("input_tokens")):
+            out.append(dict(base, kind="usage", model=m.get("model"), input=(u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0),
+                            cached=u.get("cache_read_input_tokens") or 0, output=u.get("output_tokens") or 0))
+    elif t == "call-started":
+        # Claude writes this when a tool call begins; the tool_use line may come later
+        out.append(dict(base, kind="started", call=o.get("toolUseId"), **claude_tool(o.get("name"), o.get("input"))))
+    return out
+
+
+# ---------- Codex ----------
+
+JS_STR = r"(`(?:\\.|[^`\\])*`|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')"
+# tools.exec_command({cmd: `...`}) and a stored helper that wraps it: await eval(load("r"))(`...`)
+JS_CMD = re.compile(r"exec_command\(\s*\{\s*cmd\s*:\s*" + JS_STR + r"|eval\(\s*load\([^)]*\)\s*\)\(\s*" + JS_STR)
+
+
+def js_string(s):
+    q = s[0]
+    body = s[1:-1]
+    if q == '"':
+        try:
+            return json.loads(s)
+        except ValueError:
+            return body
+    return re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t"}.get(m.group(1), m.group(1)), body)
+
+
+def codex_call(name, raw):
+    """A Codex tool call (function_call arguments or custom_tool_call input) as tool events: one per command or patch."""
+    evs = []
+    args = raw
+    if isinstance(raw, str):
+        try:
+            args = json.loads(raw)
+        except ValueError:
+            args = raw
+    if name in ("exec_command", "shell", "local_shell", "container.exec", "unified_exec") and isinstance(args, dict):
+        cmd = args.get("cmd") or args.get("command") or ""
+        if isinstance(cmd, list):
+            cmd = cmd[-1] if len(cmd) >= 3 and cmd[0] in ("bash", "sh", "zsh", "/bin/bash", "/bin/sh") else " ".join(cmd)
+        op, paths = cmd_paths(cmd)
+        evs.append({"tool": "exec_command", "cmd": cmd, "op": op, "paths": paths})
+    elif name == "apply_patch":
+        txt = raw if isinstance(raw, str) else json.dumps(raw)
+        evs.append({"tool": "apply_patch", "op": "edit", "paths": PATCH_FILE.findall(txt)})
+    elif name == "exec" and isinstance(raw, str):
+        # code mode: JavaScript that calls tools.exec_command({cmd: `...`}), tools.apply_patch(`...`)
+        for m in JS_CMD.finditer(raw):
+            cmd = js_string(m.group(1) or m.group(2))
+            op, paths = cmd_paths(cmd)
+            evs.append({"tool": "exec_command", "cmd": cmd, "op": op, "paths": paths})
+        files = PATCH_FILE.findall(raw)
+        if files:
+            evs.append({"tool": "apply_patch", "op": "edit", "paths": files})
+        if not evs:
+            evs.append({"tool": "exec", "op": "other", "paths": [], "code": short(raw, 200)})
+    else:
+        evs.append({"tool": name, "op": "other", "paths": []})
+    return evs
+
+
+EXIT_RE = re.compile(r'"exit_code"\s*:\s*(-?\d+)|Process exited with code (-?\d+)|Exit code:? (-?\d+)')
+
+
+def codex_events(o, state):
+    """Events of one line of a Codex rollout file. state keeps the session id and folder across lines."""
+    t = o.get("type")
+    p = o.get("payload") if isinstance(o.get("payload"), dict) else {}
+    if t == "session_meta":
+        state["session"] = p.get("id") or p.get("session_id")
+        state["cwd"] = p.get("cwd")
+        state["source"] = p.get("source") if isinstance(p.get("source"), str) else "subagent" if p.get("source") else None
+        return []
+    if t == "turn_context" and p.get("cwd"):
+        state["cwd"] = p["cwd"]
+        return []
+    base = {"t": o.get("timestamp"), "agent": "codex", "session": state.get("session"), "cwd": state.get("cwd")}
+    pt = p.get("type")
+    out = []
+    if t == "event_msg" and pt == "user_message":
+        state["human_seen"] = True
+        out.append(dict(base, kind="human", text=short(p.get("message") or "", 4000)))
+    elif t == "event_msg" and pt == "item_completed" and (p.get("item") or {}).get("type") == "UserMessage":
+        if not state.get("human_seen"):  # newer files have only this one
+            out.append(dict(base, kind="human", text=short(text_of((p.get("item") or {}).get("content")), 4000)))
+    elif t == "event_msg" and pt == "token_count":
+        u = ((p.get("info") or {}).get("last_token_usage")) or {}
+        if u:
+            out.append(dict(base, kind="usage", model=state.get("model"), input=(u.get("input_tokens") or 0) - (u.get("cached_input_tokens") or 0),
+                            cached=u.get("cached_input_tokens") or 0, output=u.get("output_tokens") or 0))
+    elif t == "turn_context":
+        pass
+    elif t == "response_item" and pt in ("function_call", "custom_tool_call", "local_shell_call"):
+        name = p.get("name") or ("local_shell" if pt == "local_shell_call" else "")
+        raw = p.get("arguments") if pt == "function_call" else p.get("input") if pt == "custom_tool_call" else (p.get("action") or {})
+        for i, ev in enumerate(codex_call(name, raw)):
+            out.append(dict(base, kind="tool", call=p.get("call_id"), part=i, **ev))
+    elif t == "response_item" and pt in ("function_call_output", "custom_tool_call_output"):
+        o2 = p.get("output")
+        txt = o2 if isinstance(o2, str) else text_of(o2)
+        if isinstance(o2, str):
+            try:
+                j = json.loads(o2)
+                txt = j.get("output", o2) if isinstance(j, dict) else o2
+            except ValueError:
+                pass
+        m = EXIT_RE.search(txt or "")
+        code = None
+        if m:
+            code = int(next(g for g in m.groups() if g is not None))
+        out.append(dict(base, kind="result", call=p.get("call_id"), exit=code, error=bool(code), text=short(txt)))
+    elif t == "response_item" and pt == "message" and p.get("role") == "assistant":
+        txt = text_of(p.get("content"))
+        if txt:
+            out.append(dict(base, kind="reply", text=short(txt)))
+    return out
+
+
+# ---------- files ----------
+
+def agent_of(path):
+    rp = os.path.realpath(path)
+    return "codex" if rp.startswith(os.path.realpath(CODEX_SESSIONS) + os.sep) or "/.codex/" in path else "claude"
+
+
+def read_lines(path, tail=0):
+    """Lines of a file; with tail, only the last `tail` bytes (the first, cut line is dropped)."""
+    with open(path, "rb") as h:
+        if tail:
+            size = os.fstat(h.fileno()).st_size
+            if size > tail:
+                h.seek(size - tail)
+                h.readline()
+        for line in h:
+            yield line.decode("utf-8", "replace")
+
+
+def file_events(path, since=0.0, tail=0, kinds=None):
+    agent = agent_of(path)
+    sid = os.path.basename(path)[:-6] if agent == "claude" else None
+    state = {}
+    if agent == "codex" and tail:
+        # the first line tells the session and folder: read it even with a tail
+        try:
+            with open(path, "rb") as h:
+                codex_events(json.loads(h.readline().decode("utf-8", "replace")), state)
+        except (OSError, ValueError):
+            pass
+    for line in read_lines(path, tail):
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(o, dict):
+            continue
+        evs = claude_events(o, sid) if agent == "claude" else codex_events(o, state)
+        for ev in evs:
+            if since and (parse_t(ev.get("t")) or 0) < since:
+                continue
+            if kinds and ev["kind"] not in kinds:
+                continue
+            yield ev
+
+
+def claude_files():
+    return glob.glob(os.path.join(CLAUDE_PROJECTS, "*", "*.jsonl"))
+
+
+def codex_files():
+    return glob.glob(os.path.join(CODEX_SESSIONS, "*", "*", "*", "*.jsonl"))
+
+
+def head_info(path):
+    """id, folder, title of a session file from its first lines (cheap)."""
+    agent = agent_of(path)
+    info = {"agent": agent, "file": path, "id": None, "cwd": None, "title": ""}
+    try:
+        with open(path, "rb") as h:
+            for i, raw in enumerate(h):
+                if i > 60:
+                    break
+                try:
+                    o = json.loads(raw.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if agent == "codex":
+                    p = o.get("payload") or {}
+                    if o.get("type") == "session_meta":
+                        info["id"], info["cwd"] = p.get("id"), p.get("cwd")
+                        info["source"] = p.get("source") if isinstance(p.get("source"), str) else "subagent"
+                    elif o.get("type") == "event_msg" and p.get("type") == "user_message" and not info["title"]:
+                        info["title"] = short(p.get("message", ""), 140)
+                        break
+                    elif o.get("type") == "event_msg" and p.get("type") == "item_completed" and (p.get("item") or {}).get("type") == "UserMessage":
+                        info["title"] = short(text_of(p["item"].get("content")), 140)
+                        break
+                else:
+                    info["id"] = info["id"] or o.get("sessionId")
+                    info["cwd"] = info["cwd"] or o.get("cwd")
+                    if o.get("type") == "ai-title":
+                        info["title"] = o.get("aiTitle") or info["title"]
+                    elif o.get("type") == "user" and not info["title"] and (o.get("origin") or {}).get("kind") == "human":
+                        info["title"] = short(text_of((o.get("message") or {}).get("content")), 140)
+                    if info["id"] and info["cwd"] and info["title"]:
+                        break
+    except OSError:
+        pass
+    if agent == "claude" and not info["id"]:
+        info["id"] = os.path.basename(path)[:-6]
+    return info
+
+
+def list_files(since=0.0, agent=None, cwd=None):
+    out = []
+    files = ([] if agent == "codex" else claude_files()) + ([] if agent == "claude" else codex_files())
+    for f in files:
+        try:
+            st = os.stat(f)
+        except OSError:
+            continue
+        if st.st_mtime < since:
+            continue
+        info = head_info(f)
+        if cwd and not (info.get("cwd") or "").startswith(cwd):
+            continue
+        info.update(mtime=iso(st.st_mtime), size=st.st_size, at=st.st_mtime)
+        out.append(info)
+    out.sort(key=lambda x: -x["at"])
+    return out
+
+
+def find_session(sid):
+    for f in glob.glob(os.path.join(CLAUDE_PROJECTS, "*", sid + ".jsonl")):
+        return f
+    for f in glob.glob(os.path.join(CODEX_SESSIONS, "*", "*", "*", "*%s*.jsonl" % sid)):
+        return f
+    return None
+
+
+# ---------- live agents: terminal → session ----------
+
+def procs():
+    """pid → (ppid, elapsed seconds, args) of every process here."""
+    out = {}
+    linux = sys.platform.startswith("linux")
+    fmt = "pid=,ppid=,etimes=,args=" if linux else "pid=,ppid=,etime=,command="
+    try:
+        txt = subprocess.run(["ps", "-A", "-o", fmt], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return out
+    for line in txt.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 3:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        el = parts[2]
+        if linux:
+            secs = int(el) if el.isdigit() else 0
+        else:
+            d, _, hms = el.rpartition("-")
+            n = [int(x) for x in hms.split(":")]
+            while len(n) < 3:
+                n.insert(0, 0)
+            secs = (int(d) if d else 0) * 86400 + n[0] * 3600 + n[1] * 60 + n[2]
+        out[pid] = (ppid, secs, parts[3] if len(parts) > 3 else "")
+    return out
+
+
+def descendants(ps, pid):
+    kids = {}
+    for p, (pp, _e, _a) in ps.items():
+        kids.setdefault(pp, []).append(p)
+    out, stack = [], [pid]
+    while stack:
+        for k in kids.get(stack.pop(), []):
+            out.append(k)
+            stack.append(k)
+    return out
+
+
+def agent_pid(ps, root, kind):
+    """The agent's own process under a terminal's shell: the first one whose program is named claude or codex."""
+    for p in [root] + descendants(ps, root):
+        args = ps.get(p, (0, 0, ""))[2].split()
+        if args and os.path.basename(args[0]) == kind:
+            return p
+    return None
+
+
+def open_rollout(pid):
+    """The rollout file a Codex process holds open."""
+    if sys.platform.startswith("linux"):
+        try:
+            for fd in os.listdir("/proc/%d/fd" % pid):
+                try:
+                    t = os.readlink("/proc/%d/fd/%s" % (pid, fd))
+                except OSError:
+                    continue
+                if "/.codex/sessions/" in t and t.endswith(".jsonl"):
+                    return t
+        except OSError:
+            return None
+        return None
+    try:
+        txt = subprocess.run(["lsof", "-p", str(pid), "-Fn"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for line in txt.splitlines():
+        if line.startswith("n") and "/.codex/sessions/" in line and line.endswith(".jsonl"):
+            return line[1:]
+    return None
+
+
+def session_of(kind, pid, cwd):
+    """Session file of a live agent process: Claude's ~/.claude/sessions/<pid>.json, Codex's open rollout file;
+    else the newest session file started in its folder."""
+    if pid and kind == "claude":
+        try:
+            with open(os.path.join(HOME, ".claude/sessions/%d.json" % pid)) as h:
+                sid = json.load(h).get("sessionId")
+            f = find_session(sid) if sid else None
+            if f:
+                return f
+        except (OSError, ValueError):
+            pass
+    if pid and kind == "codex":
+        f = open_rollout(pid)
+        if f:
+            return f
+    if not cwd:
+        return None
+    if kind == "claude":
+        cands = glob.glob(os.path.join(CLAUDE_PROJECTS, re.sub(r"[^A-Za-z0-9]", "-", cwd), "*.jsonl"))
+    else:
+        cands = [f for f in sorted(codex_files(), key=os.path.getmtime, reverse=True)[:200] if head_info(f).get("cwd") == cwd]
+    return max(cands, key=os.path.getmtime) if cands else None
+
+
+def kind_of(agent):
+    a = (agent or "").lower()
+    return "claude" if "claude" in a else "codex" if "codex" in a else None
+
+
+def hc_terminals():
+    """Live agent terminals of hc here: [{address, agent, status, cwd, pid}] (Mac: with hc get for the pid)."""
+    hc = shutil_which("hc")
+    try:
+        ls = json.loads(subprocess.run([hc, "ls", "--json"], capture_output=True, text=True, timeout=20).stdout or "{}")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    out = []
+    for t in ls.get("terminals", []) if isinstance(ls, dict) else ls:
+        if "/" in t.get("address", "") or not kind_of(t.get("agent")):
+            continue
+        out.append({"address": t["address"], "agent": kind_of(t.get("agent")), "status": t.get("status"), "cwd": t.get("cwd")})
+    for t in out:
+        try:
+            g = json.loads(subprocess.run([hc, "get", t["address"], "--json"], capture_output=True, text=True, timeout=10).stdout or "{}")
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            continue
+        fg = g.get("foreground") or {}
+        t["pid"] = fg.get("pid") or g.get("pid")
+        t["cwd"] = fg.get("cwd") or t["cwd"]
+    return out
+
+
+def shutil_which(name):
+    import shutil
+    return shutil.which(name) or os.path.join(HOME, ".local/bin", name)
+
+
+def live(terms=None):
+    """Live agents here with their session file. terms: given by the caller (the Mac asks hc for another machine's
+    terminals and passes them, since hc ls there may not list them), else hc ls here."""
+    terms = terms if terms is not None else hc_terminals()
+    ps = procs()
+    out = []
+    for t in terms:
+        kind = t.get("agent")
+        pid = t.get("pid")
+        apid = agent_pid(ps, pid, kind) if pid else None
+        f = session_of(kind, apid or pid, t.get("cwd"))
+        x = dict(t, agent_pid=apid, file=f)
+        if f:
+            try:
+                st = os.stat(f)
+                x.update(size=st.st_size, mtime=st.st_mtime)
+            except OSError:
+                pass
+        out.append(x)
+    return out
+
+
+# ---------- pulse ----------
+
+QUIET_MIN = 5          # minutes without the session file growing
+LOOP_N = 3             # the same command or edit this many times in a row
+WAIT_MIN = 1           # a tool call open this long (its process alive) is «ждёт команду»
+BACKGROUND = re.compile(r"mcp|npm exec|caffeinate|code-mode-host|fsmonitor|node .*server|pyright|gopls|typescript", re.I)
+
+
+def cmd_label(cmd, n=60):
+    c = " ".join((cmd or "").split())
+    c = re.sub(r"^cd [^;&]+(?:&&|;)\s*", "", c)
+    return c if len(c) <= n else c[:n - 1] + "…"
+
+
+def loop_key(ev):
+    if ev.get("op") == "edit" and ev.get("paths"):
+        return "edit " + ",".join(sorted(ev["paths"]))
+    if ev.get("cmd"):
+        return "cmd " + " ".join(ev["cmd"].split())
+    return None
+
+
+def pulse_of(t, ps, now, prev):
+    """The pulse word of one live agent: None (all fine), «тихо Nм», «по кругу», «ждёт команду: cmd»."""
+    f = t.get("file")
+    if t.get("status") != "working" or not f:
+        return None
+    quiet = (now - t.get("mtime", now)) / 60.0
+    tools, results, calls = [], set(), set()
+    for ev in file_events(f, tail=400000):
+        if ev["kind"] in ("tool", "started") and not ev.get("side"):
+            key = (ev.get("call"), ev.get("part", 0))
+            if ev.get("call") and key in calls:  # Claude writes call-started and then the tool_use of the same call
+                continue
+            calls.add(key)
+            tools.append(ev)
+        elif ev["kind"] == "result":
+            results.add(ev.get("call"))
+    # «по кругу»: the last LOOP_N tool calls are the same command or edit of the same files, within 20 minutes
+    keys = [loop_key(e) for e in tools[-LOOP_N:]]
+    if len(keys) == LOOP_N and keys[0] and len(set(keys)) == 1:
+        first = parse_t(tools[-LOOP_N].get("t")) or 0
+        if now - first < 20 * 60:
+            return {"word": "по кругу", "detail": cmd_label(tools[-1].get("cmd") or "правит " + ", ".join(tools[-1].get("paths", []))), "since": tools[-LOOP_N].get("t")}
+    # «ждёт команду»: the last call has no result yet and a process of it is alive under the agent
+    if tools and tools[-1].get("call") not in results and tools[-1].get("cmd"):
+        last = tools[-1]
+        started = parse_t(last.get("t")) or now
+        if now - started >= WAIT_MIN * 60:
+            apid = t.get("agent_pid") or t.get("pid")
+            alive = False
+            for d in descendants(ps, apid) if apid else []:
+                _pp, el, args = ps[d]
+                if BACKGROUND.search(args) or el > now - started + 30:
+                    continue
+                alive = True
+                break
+            if alive:
+                return {"word": "ждёт команду: " + cmd_label(last["cmd"], 40), "since": last.get("t"), "minutes": int((now - started) // 60)}
+    if quiet >= QUIET_MIN:
+        return {"word": "тихо %dм" % int(quiet), "since": iso(t.get("mtime", now)), "minutes": int(quiet)}
+    return None
+
+
+def pulse(terms=None, write=False, prefix=""):
+    now = time.time()
+    path = os.path.join(STATE, "pulse.json")
+    try:
+        with open(path) as h:
+            prev = json.load(h).get("terminals", {})
+    except (OSError, ValueError):
+        prev = {}
+    ps = procs()
+    out = {}
+    for t in live(terms):
+        try:
+            w = pulse_of(t, ps, now, prev)
+        except Exception as e:  # a file this reader can't parse: fall back to time only
+            w = None
+            if t.get("status") == "working" and now - t.get("mtime", now) >= QUIET_MIN * 60:
+                w = {"word": "тихо %dм" % int((now - t["mtime"]) // 60), "since": iso(t["mtime"]), "error": str(e)[:200]}
+        if w:
+            w.update(agent=t.get("agent"), session=os.path.basename(t.get("file") or "")[:-6], cwd=t.get("cwd"))
+            out[t["address"]] = w
+    data = {"updated": iso(now), "terminals": out}
+    if write:
+        write_json(path, data)
+    if prefix:
+        data = dict(data, terminals={prefix + k: v for k, v in out.items()})
+    return data
+
+
+# ---------- read coverage ----------
+
+IMAGE = re.compile(r"\.(png|jpe?g|gif|webp|bmp|tiff?|heic|ico|pdf)$", re.I)
+MD_LINK = re.compile(r"\]\(([^)\s][^)]*)\)")
+
+
+def task_materials(d):
+    """Files a task gives its agents to read: everything in context/ (links followed, images left out) and local
+    files TASK.md links to."""
+    mats = []
+    ctx = os.path.join(d, "context")
+    for root, dirs, files in os.walk(ctx, followlinks=True):
+        dirs[:] = [x for x in dirs if not x.startswith(".")]
+        for n in sorted(files):
+            p = os.path.join(root, n)
+            if not IMAGE.search(n) and not n.startswith("."):
+                mats.append(p)
+    try:
+        with open(os.path.join(d, "TASK.md"), errors="replace") as h:
+            text = h.read()
+    except OSError:
+        text = ""
+    for m in MD_LINK.finditer(text):
+        link = m.group(1).split("#")[0].strip()
+        if not link or re.match(r"^[a-z]+:", link) or IMAGE.search(link):
+            continue
+        p = link if link.startswith("/") else os.path.join(d, link)
+        if os.path.isfile(p) and p not in mats:
+            mats.append(p)
+    # the same file twice (a YouTrack attachment also copied by hand into context/): keep the first
+    import hashlib
+    out, sums = [], set()
+    for p in mats:
+        try:
+            with open(p, "rb") as h:
+                sm = hashlib.sha1(h.read(20 * 1024 * 1024)).hexdigest()
+        except OSError:
+            continue
+        if sm not in sums:
+            sums.add(sm)
+            out.append(p)
+    return out
+
+
+def variants(p, d):
+    """Ways an agent may write a path: absolute, real path, relative to the task folder, under context/."""
+    out = {p, os.path.realpath(p)}
+    for base in (d, os.path.realpath(d)):
+        if p.startswith(base + "/"):
+            out.add(p[len(base) + 1:])
+    rp = os.path.realpath(p)
+    home = os.path.realpath(HOME)
+    if rp.startswith(home + "/"):
+        out.add("~" + rp[len(home):])
+    # a link in context/ to a file elsewhere: the agent may open the real file from its own folder (docs/README.md)
+    if rp != os.path.abspath(p):
+        parts = rp.split("/")
+        if len(parts) > 2:
+            out.add("/".join(parts[-2:]))
+    for n in out.copy():
+        if "/context/" in n:
+            out.add(n.split("/context/", 1)[1])
+    return {x for x in out if len(x) > 3}
+
+
+def task_sessions(d):
+    """Session files of a task: started in its folder, its .agents/<who> folders, or the impl folder of an adopted chat."""
+    folders = {d, os.path.realpath(d)}
+    try:
+        for n in os.listdir(os.path.join(d, ".agents")):
+            folders.add(os.path.join(d, ".agents", n))
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(d, "meta.json")) as h:
+            meta = json.load(h)
+        if meta.get("impl_folder"):
+            folders.add(meta["impl_folder"])
+        for r in meta.get("repos") or []:
+            if isinstance(r, dict) and r.get("path"):
+                folders.add(r["path"])
+    except (OSError, ValueError):
+        meta = {}
+    created = (meta.get("created") or 0) / 1000.0
+    out = []
+    for f in claude_files():
+        if os.path.basename(os.path.dirname(f)) in {re.sub(r"[^A-Za-z0-9]", "-", x) for x in folders}:
+            if os.path.getmtime(f) >= created:
+                out.append(f)
+    for f in codex_files():
+        if os.path.getmtime(f) < created:
+            continue
+        info = head_info(f)
+        if info.get("cwd") in folders and info.get("source") != "exec":
+            out.append(f)
+    return out
+
+
+def seen(d):
+    d = os.path.abspath(os.path.expanduser(d))
+    mats = task_materials(d)
+    files = task_sessions(d)
+    blob = []
+    editing = False
+    # opened = named in a tool call (Read, cat, sed, rg...). Tool output doesn't count: reading TASK.md prints every
+    # material's path without opening any of them.
+    for f in files:
+        for ev in file_events(f, kinds={"tool", "started"}):
+            if ev.get("op") == "edit":
+                editing = True
+            blob.append(" ".join(ev.get("paths") or []) + " " + (ev.get("cmd") or ""))
+    hay = "\n".join(blob)
+    not_opened = []
+    for p in mats:
+        if not any(v in hay for v in variants(p, d)):
+            not_opened.append(p)
+    rel = [x[len(d) + 1:] if x.startswith(d + "/") else x for x in not_opened]
+    names = [os.path.basename(x) for x in rel]
+    text = ""
+    if not_opened and files and editing:  # only once the agent edits: before that it may still read them
+        text = "не открыл: %d из %d" % (len(not_opened), len(mats))
+    return {"updated": iso(time.time()), "task": os.path.basename(d), "dir": d, "materials": len(mats), "sessions": len(files),
+            "editing": editing, "not_opened": rel, "names": names, "text": text}
+
+
+def coverage(root):
+    """seen() of every open task under a tasks root (a task: a folder with meta.json, not done)."""
+    root = os.path.expanduser(root)
+    out = {}
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return out
+    for n in names:
+        d = os.path.join(root, n)
+        try:
+            with open(os.path.join(d, "meta.json")) as h:
+                meta = json.load(h)
+        except (OSError, ValueError):
+            continue
+        if meta.get("done"):
+            continue
+        out[meta.get("key") or n] = seen(d)
+    return out
+
+
+# ---------- last activity per folder ----------
+
+def active(since=0.0, roots=None):
+    """Per session: folder and time of the last human message and of the last change, for sessions changed since."""
+    out = []
+    for info in list_files(since):
+        if roots and not any((info.get("cwd") or "").startswith(r) for r in roots):
+            continue
+        last_human = None
+        for ev in file_events(info["file"], tail=300000, kinds={"human"}):
+            last_human = ev.get("t")
+        out.append({"agent": info["agent"], "id": info["id"], "cwd": info["cwd"], "title": info["title"], "changed": info["mtime"], "last_human": last_human})
+    return out
+
+
+# ---------- tests ----------
+
+CLAUDE_SAMPLE = [
+    {"type": "user", "sessionId": "s1", "cwd": "/w/repo", "timestamp": "2026-12-20T10:00:00Z", "origin": {"kind": "human"},
+     "message": {"role": "user", "content": "почини тест"}},
+    {"type": "assistant", "sessionId": "s1", "cwd": "/w/repo", "timestamp": "2026-12-20T10:00:05Z",
+     "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 2, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 50, "output_tokens": 30},
+                 "content": [{"type": "text", "text": "Смотрю."},
+                             {"type": "tool_use", "id": "tu1", "name": "Read", "input": {"file_path": "/w/repo/a.go"}},
+                             {"type": "tool_use", "id": "tu2", "name": "Bash", "input": {"command": "cd /w/repo && go test ./... | tail -5"}},
+                             {"type": "tool_use", "id": "tu3", "name": "Edit", "input": {"file_path": "/w/repo/a.go", "old_string": "x", "new_string": "y"}}]}},
+    {"type": "user", "sessionId": "s1", "cwd": "/w/repo", "timestamp": "2026-12-20T10:00:09Z",
+     "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "package a"}]}},
+    {"type": "user", "sessionId": "s1", "cwd": "/w/repo", "timestamp": "2026-12-20T10:00:10Z", "isMeta": True,
+     "message": {"role": "user", "content": "<system-reminder>x</system-reminder>"}},
+    {"type": "call-started", "sessionId": "s1", "timestamp": "2026-12-20T10:00:11Z", "toolUseId": "tu4", "name": "Bash", "input": {"command": "sed -n 1,20p docs/README.md"}},
+]
+CODEX_SAMPLE = [
+    {"timestamp": "2026-12-20T10:00:00Z", "type": "session_meta", "payload": {"id": "c1", "cwd": "/w/task", "source": "cli"}},
+    {"timestamp": "2026-12-20T10:00:01Z", "type": "event_msg", "payload": {"type": "user_message", "message": "разберись"}},
+    {"timestamp": "2026-12-20T10:00:02Z", "type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "call_id": "f1",
+                                                                              "arguments": "{\"cmd\": \"rg -n Foo internal/ && cat context/swagger.yaml\"}"}},
+    {"timestamp": "2026-12-20T10:00:03Z", "type": "response_item", "payload": {"type": "function_call_output", "call_id": "f1", "output": "Process exited with code 1\nOutput:\nnothing"}},
+    {"timestamp": "2026-12-20T10:00:04Z", "type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec", "call_id": "f2", "status": "completed",
+                                                                              "input": "text(await tools.exec_command({cmd:`go test ./internal/... -run TestX`}))\nawait tools.apply_patch(`*** Begin Patch\n*** Update File: internal/x.go\n@@\n-a\n+b\n*** End Patch`)"}},
+    {"timestamp": "2026-12-20T10:00:05Z", "type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "f2",
+                                                                              "output": [{"type": "input_text", "text": "{\"exit_code\":0,\"output\":\"ok\"}"}]}},
+    {"timestamp": "2026-12-20T10:00:06Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 1000, "cached_input_tokens": 800, "output_tokens": 50}}}},
+    {"timestamp": "2026-12-20T10:00:07Z", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Готово"}]}},
+    {"timestamp": "2026-12-20T10:00:08Z", "type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": "разберись"}]}}},
+]
+
+
+def run_tests():
+    import tempfile
+    fails = []
+
+    def check(name, cond):
+        if not cond:
+            fails.append(name)
+
+    tmp = tempfile.mkdtemp()
+    global CLAUDE_PROJECTS, CODEX_SESSIONS
+    cp, cs = CLAUDE_PROJECTS, CODEX_SESSIONS
+    CLAUDE_PROJECTS = os.path.join(tmp, "claude")
+    CODEX_SESSIONS = os.path.join(tmp, "codex")
+    try:
+        cf = os.path.join(CLAUDE_PROJECTS, "-w-repo", "s1.jsonl")
+        os.makedirs(os.path.dirname(cf))
+        with open(cf, "w") as h:
+            h.write("\n".join(json.dumps(x) for x in CLAUDE_SAMPLE) + "\n{broken\n")
+        xf = os.path.join(CODEX_SESSIONS, "2026", "12", "20", "rollout-2026-12-20T10-00-00-c1.jsonl")
+        os.makedirs(os.path.dirname(xf))
+        with open(xf, "w") as h:
+            h.write("\n".join(json.dumps(x) for x in CODEX_SAMPLE) + "\n")
+        ce = list(file_events(cf))
+        k = [e["kind"] for e in ce]
+        check("claude kinds", k == ["human", "reply", "tool", "tool", "tool", "usage", "result", "started"])
+        check("claude human", ce[0]["text"] == "почини тест" and ce[0]["session"] == "s1" and ce[0]["cwd"] == "/w/repo")
+        check("claude read", ce[2]["op"] == "read" and ce[2]["paths"] == ["/w/repo/a.go"])
+        check("claude bash", ce[3]["cmd"].startswith("cd /w/repo") and ce[3]["op"] == "run")
+        check("claude edit", ce[4]["op"] == "edit")
+        check("claude usage", ce[5]["input"] == 102 and ce[5]["cached"] == 50 and ce[5]["output"] == 30)
+        check("claude started sed", ce[7]["op"] == "read" and ce[7]["paths"] == ["docs/README.md"])
+        xe = list(file_events(xf))
+        k = [e["kind"] for e in xe]
+        check("codex kinds", k == ["human", "tool", "result", "tool", "tool", "result", "usage", "reply"])
+        check("codex human once", sum(1 for e in xe if e["kind"] == "human") == 1)
+        check("codex rg+cat", xe[1]["op"] == "read" and "internal/" in xe[1]["paths"] and "context/swagger.yaml" in xe[1]["paths"])
+        check("codex exit", xe[2]["exit"] == 1 and xe[2]["error"])
+        check("codex js cmd", xe[3]["cmd"] == "go test ./internal/... -run TestX")
+        check("codex js patch", xe[4]["op"] == "edit" and xe[4]["paths"] == ["internal/x.go"])
+        check("codex exit json", xe[5]["exit"] == 0 and not xe[5]["error"])
+        check("codex usage", xe[6]["input"] == 200 and xe[6]["cached"] == 800)
+        check("codex session", all(e["session"] == "c1" and e["cwd"] == "/w/task" for e in xe))
+        check("tail keeps codex session", all(e["session"] == "c1" for e in file_events(xf, tail=600)))
+        fl = list_files()
+        check("files", len(fl) == 2 and {x["agent"] for x in fl} == {"claude", "codex"})
+        check("find", find_session("c1") == xf and find_session("s1") == cf)
+        check("cmd_paths redirect", cmd_paths("echo x > out.txt")[0] == "edit")
+        check("cmd_paths sed", cmd_paths("sed -n '1,40p' a/b.go")[1] == ["a/b.go"])
+        # pulse: a loop of the same command
+        lf = os.path.join(CLAUDE_PROJECTS, "-w-repo", "s2.jsonl")
+        now = time.time()
+        rows = []
+        for i in range(3):
+            rows.append({"type": "assistant", "sessionId": "s2", "timestamp": iso(now - 60 + i), "message": {"content": [{"type": "tool_use", "id": "L%d" % i, "name": "Bash", "input": {"command": "go test ./..."}}]}})
+            rows.append({"type": "user", "sessionId": "s2", "timestamp": iso(now - 59 + i), "message": {"content": [{"type": "tool_result", "tool_use_id": "L%d" % i, "content": "FAIL"}]}})
+        with open(lf, "w") as h:
+            h.write("\n".join(json.dumps(x) for x in rows) + "\n")
+        w = pulse_of({"status": "working", "file": lf, "mtime": now}, {}, now, {})
+        check("pulse loop", w and w["word"] == "по кругу")
+        w = pulse_of({"status": "working", "file": cf, "mtime": now - 9 * 60}, {}, now, {})
+        check("pulse quiet", w and w["word"] == "тихо 9м")
+        w = pulse_of({"status": "idle", "file": cf, "mtime": now - 9 * 60}, {}, now, {})
+        check("pulse idle", w is None)
+        # coverage
+        td = os.path.join(tmp, "task")
+        os.makedirs(os.path.join(td, "context"))
+        for n in ("swagger.yaml", "README.md", "pic.png"):
+            with open(os.path.join(td, "context", n), "w") as h:
+                h.write(n)
+        with open(os.path.join(td, "context", "copy-of-README.md"), "w") as h:
+            h.write("README.md")  # the same content twice counts once
+        with open(os.path.join(td, "TASK.md"), "w") as h:
+            h.write("see [swagger](context/swagger.yaml) and [site](https://x.y)\n")
+        tf = os.path.join(CODEX_SESSIONS, "2026", "12", "20", "rollout-t.jsonl")
+        rows = [dict(CODEX_SAMPLE[0], payload={"id": "c2", "cwd": td, "source": "cli"}), CODEX_SAMPLE[2], CODEX_SAMPLE[4]]
+        with open(tf, "w") as h:
+            h.write("\n".join(json.dumps(x) for x in rows) + "\n")
+        s = seen(td)
+        check("coverage", s["not_opened"] == ["context/README.md"] and s["text"] == "не открыл: 1 из 2" and s["editing"])
+    finally:
+        CLAUDE_PROJECTS, CODEX_SESSIONS = cp, cs
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+    if fails:
+        print("FAIL: " + ", ".join(fails))
+        return 1
+    print("ok: claude and codex samples, pulse, coverage")
+    return 0
+
+
+# ---------- command line ----------
+
+def on_machine(machine, argv, stdin=None):
+    with open(os.path.abspath(__file__)) as h:
+        src = h.read()
+    hc = shutil_which("hc")
+    r = subprocess.run([hc, "exec", "--on", machine, "-i", "python3", "-"] + argv, input=src if stdin is None else src,
+                       capture_output=True, text=True, timeout=300)
+    sys.stderr.write(r.stderr)
+    sys.stdout.write(r.stdout)
+    return r.returncode
+
+
+def main(argv):
+    import argparse
+    if argv[:1] == ["--on"] and len(argv) > 2:
+        return on_machine(argv[1], argv[2:])
+    ap = argparse.ArgumentParser(prog="herdr-sessions", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd")
+    f = sub.add_parser("files")
+    f.add_argument("--since", default="1d")
+    f.add_argument("--agent", choices=["claude", "codex"])
+    f.add_argument("--cwd")
+    e = sub.add_parser("events")
+    e.add_argument("--session")
+    e.add_argument("--file")
+    e.add_argument("--since")
+    e.add_argument("--kinds")
+    e.add_argument("--tail", type=int, default=0)
+    r = sub.add_parser("recent")
+    r.add_argument("--since", default="2h")
+    r.add_argument("--cwd")
+    r.add_argument("--kinds")
+    lv = sub.add_parser("live")
+    lv.add_argument("--terms", help="JSON list of terminals (address, agent, status, cwd, pid); default: hc ls here")
+    p = sub.add_parser("pulse")
+    p.add_argument("--write", action="store_true", help="also write ~/.herdr/state/pulse.json here")
+    p.add_argument("--terms")
+    p.add_argument("--prefix", default="", help="put before each address in the output (wb/)")
+    s = sub.add_parser("seen")
+    s.add_argument("--dir", required=True)
+    cv = sub.add_parser("coverage")
+    cv.add_argument("--root", required=True, help="a tasks folder: seen for each open task in it")
+    a = sub.add_parser("active")
+    a.add_argument("--since", default="7d")
+    a.add_argument("--root", action="append")
+    sub.add_parser("test")
+    a = ap.parse_args(argv)
+    if a.cmd == "files":
+        print(json.dumps(list_files(since_arg(a.since), a.agent, a.cwd), ensure_ascii=False))
+    elif a.cmd == "events":
+        path = a.file or (find_session(a.session) if a.session else None)
+        if not path:
+            raise SystemExit("no session file for %s" % (a.session or "?"))
+        kinds = set(a.kinds.split(",")) if a.kinds else None
+        for ev in file_events(path, since_arg(a.since), a.tail, kinds):
+            print(json.dumps(ev, ensure_ascii=False))
+    elif a.cmd == "recent":
+        kinds = set(a.kinds.split(",")) if a.kinds else None
+        since = since_arg(a.since)
+        for info in list_files(since, cwd=a.cwd):
+            for ev in file_events(info["file"], since, 0, kinds):
+                print(json.dumps(ev, ensure_ascii=False))
+    elif a.cmd == "live":
+        print(json.dumps(live(json.loads(a.terms) if a.terms else None), ensure_ascii=False))
+    elif a.cmd == "pulse":
+        print(json.dumps(pulse(json.loads(a.terms) if a.terms else None, a.write, a.prefix), ensure_ascii=False))
+    elif a.cmd == "seen":
+        print(json.dumps(seen(a.dir), ensure_ascii=False))
+    elif a.cmd == "coverage":
+        print(json.dumps(coverage(a.root), ensure_ascii=False))
+    elif a.cmd == "active":
+        print(json.dumps(active(since_arg(a.since), a.root), ensure_ascii=False))
+    elif a.cmd == "test":
+        return run_tests()
+    else:
+        ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        pass

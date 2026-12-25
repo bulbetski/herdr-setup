@@ -1,0 +1,1737 @@
+#!/usr/bin/env python3
+"""herdr-rules: the owner's corrections become short rule lists, one per world, kept inside the world map.
+
+A world map is the AGENTS.md (or CLAUDE.md) that both agents load anyway. Herdr touches only the text between
+two marker lines:
+
+    <!-- herdr:rules begin. Правила ведёт Herdr, текст можно править руками -->
+    ## Правила
+    ### Раздел
+    - Текст правила. [r12]
+    <!-- herdr:rules end -->
+
+Everything else about a rule (quotes it came from, corrections count, trigger words, when its situation last
+came up, how many sessions a day hit its trigger words over the last 30 days) lives next to it in ~/.herdr/rules/<world>/rules.json on the same machine. The review queue (new rules,
+merges, archive, conflicts, broken links, rules that did not work, broken runbooks) is
+~/.herdr/rules/<world>/queue.json; nothing reaches a map file without the owner's «да», except numbering
+hand-written lines and moving rules unused for 60 days to ~/.herdr/rules/<world>/archive.md (both undoable).
+
+Worlds of this machine: ~/.herdr/rules/worlds.json (machine-local, not in the repo):
+    {"worlds": {"<id>": {"title": "...", "line_world": "wb|dd|pe|hd", "files": ["~/path/AGENTS.md", ...],
+                         "prefix": "r", "roots": ["~/path"], "head": "## Правила"}},
+     "model": {"argv": ["sh", "-c", "... reads the prompt on stdin ..."]}}
+The first file is the one read; the others get the same block on every write (CLAUDE.md and AGENTS.md twins).
+
+Commands (all print JSON with --json):
+    dump [--world W]                   rules, queue, archive and limits for the Herdr window
+    answer <world> <item> <choice> [--text T]   apply a queue item («да», «нет», «оставить», «убрать», ...)
+    edit <world> <rule> --text T       change a rule's text;   add <world> --text T [--section S]
+    archive <world> <rule>             move to the archive;    restore <world> <rule>
+    undo <world>                       undo the last write to that world
+    queue-add <world> --kind K --text T [--rule r] [--proposed T] [--source S] [--key K]
+    review [--world W]                 answer the queue in a terminal
+    nightly [--date D] [--no-model] [--dry-run]   the nightly pass (after the worklog timer)
+    recount [--days 30] [--world W] [--dry-run]   count trigger hits per rule and day again from the sessions
+                                       of the last 30 days (no model); dump gives fires_30d per rule
+    digest [--since D]                 one-line week summary for self-improve
+    world-line                         rewrite ~/.herdr/state/world-line.d/rules.json
+    open --world W [--machine M] [--rule R]   open the Herdr window on that world (Mac), R selected and open
+Python 3.9+, stdlib only. On another machine it runs from ~/.local/bin/herdr-rules (copied by `install-remote`).
+"""
+import argparse
+import datetime as dt
+import difflib
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+BASE = os.path.join(HOME, ".herdr", "rules")
+STATE = os.path.join(HOME, ".herdr", "state")
+BACKUPS = os.path.join(HOME, ".backups")
+BEGIN = "<!-- herdr:rules begin. Правила ведёт Herdr, текст можно править руками -->"
+BEGIN_RE = re.compile(r"^<!-- herdr:rules begin\b.*-->\s*$")
+END = "<!-- herdr:rules end -->"
+TAG_RE = re.compile(r"\s*\[([a-z]{1,2}\d+)\]\s*$")
+LIMIT_RULES = 40
+LIMIT_BYTES = 4096
+ARCHIVE_DAYS = 60
+ASK_DAYS = 90
+SEEN_ONCE_DAYS = 30
+UNDO_KEEP = 30
+FIRES_DAYS = 30
+
+# Owner's corrections: the same signals as self-improve's mine.py, plus the ones from the rules design.
+CORRECTION = re.compile(
+    r"я же (говорил|сказал|просил|писал)|сколько (раз|можно)|опять|снова|не то\b|неправильно|не так\b|"
+    r"должен быть|должно быть|должна быть|не надо|не нужно|не просил|зачем ты|нахуя|нахуй|какого ху|"
+    r"\b(бля|блять|сука|пиздец)\b.*\b(не|нет)\b|\b(не|нет)\b.*\b(бля|блять|сука|пиздец)\b|"
+    r"\bвсегда\b|\bникогда\b|\bкаждый раз\b|"
+    r"i (already )?(told|said|asked)|not what i asked|didn.t ask|don.t do that|\bwrong\b|\bagain\b|"
+    r"\balways\b|\bnever\b|\bwhy did you\b",
+    re.I,
+)
+STRONG = re.compile(r"\bвсегда\b|\bникогда\b|я же (говорил|сказал|просил|писал)|\balways\b|\bnever\b|i (already )?told", re.I)
+SKIP_PREFIX = ("<", "This session is being continued", "Caveat:", "[Request interrupted", "# ", "Use the worklog skill")
+
+KIND_WORD = {
+    "new": "новое", "merge": "склеить", "archive": "в архив", "ask": "ещё нужно?", "conflict": "спорит",
+    "link": "ссылка сломана", "missed": "не сработало", "check": "в проверку", "runbook": "ранбук",
+    "note": "заметка",
+}
+ANSWERS = {
+    "conflict": ["оставить", "убрать", "переписать"],
+    "link": ["поправить", "в архив", "нет"],
+    "ask": ["нужно", "в архив"],
+}
+
+
+# ---------------------------------------------------------------- small helpers
+
+def now():
+    return dt.datetime.now().astimezone()
+
+
+def now_iso():
+    return now().replace(microsecond=0).isoformat()
+
+
+def today():
+    return dt.date.today()
+
+
+def parse_ts(v):
+    if not v:
+        return None
+    try:
+        if isinstance(v, (int, float)):
+            return dt.datetime.fromtimestamp(v / 1000 if v > 1e11 else v).astimezone()
+        t = dt.datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        return t if t.tzinfo else t.astimezone()
+    except ValueError:
+        return None
+
+
+def expand(p):
+    return os.path.expanduser(os.path.expandvars(p))
+
+
+def load_json(path, default):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def write_atomic(path, text):
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    tmp = os.path.join(d, ".%s.%d.tmp" % (os.path.basename(path), os.getpid()))
+    with open(tmp, "w") as fh:
+        fh.write(text)
+    try:
+        os.chmod(tmp, os.stat(path).st_mode & 0o777)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def write_json(path, data):
+    write_atomic(path, json.dumps(data, ensure_ascii=False, indent=1) + "\n")
+
+
+def norm(text):
+    t = TAG_RE.sub("", text or "").lower()
+    t = re.sub(r"[`*_«»\"'.,:;!?()\[\]-]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def similar(a, b):
+    a, b = norm(a), norm(b)
+    if not a or not b:
+        return False
+    return a == b or difflib.SequenceMatcher(None, a, b).ratio() > 0.86
+
+
+def plural(n, one, few, many):
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
+def mmdd(d):
+    if isinstance(d, str):
+        d = d[:10]
+        return d[5:] if len(d) >= 10 else d
+    return d.strftime("%m-%d")
+
+
+def days_since(day):
+    if not day:
+        return None
+    try:
+        return (today() - dt.date.fromisoformat(str(day)[:10])).days
+    except ValueError:
+        return None
+
+
+def flat(text):
+    return re.sub(r"\s*\n\s*", " ", text or "").strip()
+
+
+def clip(s, n):
+    s = flat(s)
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+def say(obj, as_json, text=None):
+    if as_json:
+        print(json.dumps(obj, ensure_ascii=False))
+    elif text is not None:
+        print(text)
+
+
+def die(msg, code=1):
+    print("herdr-rules: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+class Lock:
+    """One writer per world: the window, the nightly pass and the terminal review may overlap."""
+
+    def __init__(self, world):
+        os.makedirs(os.path.join(BASE, world), exist_ok=True)
+        self.path = os.path.join(BASE, world, ".lock")
+
+    def __enter__(self):
+        self.fh = open(self.path, "w")
+        fcntl.flock(self.fh, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.fh, fcntl.LOCK_UN)
+        self.fh.close()
+
+
+# ---------------------------------------------------------------- worlds and files
+
+def config():
+    cfg = load_json(os.path.join(BASE, "worlds.json"), None)
+    if not cfg or not cfg.get("worlds"):
+        die("no worlds on this machine: write %s (see --help)" % os.path.join(BASE, "worlds.json"))
+    return cfg
+
+
+def world_cfg(cfg, world):
+    w = cfg["worlds"].get(world)
+    if not w:
+        die("unknown world %s (have: %s)" % (world, ", ".join(cfg["worlds"])))
+    return w
+
+
+def wdir(world):
+    return os.path.join(BASE, world)
+
+
+def meta_path(world):
+    return os.path.join(wdir(world), "rules.json")
+
+
+def queue_path(world):
+    return os.path.join(wdir(world), "queue.json")
+
+
+def archive_path(world):
+    return os.path.join(wdir(world), "archive.md")
+
+
+def load_meta(world):
+    m = load_json(meta_path(world), {})
+    m.setdefault("next", 1)
+    m.setdefault("rules", {})
+    m.setdefault("rejected", [])
+    m.setdefault("seen_once", [])
+    m.setdefault("backed_up", {})
+    return m
+
+
+def load_queue(world):
+    q = load_json(queue_path(world), {})
+    q.setdefault("items", [])
+    q.setdefault("next", 1)
+    return q
+
+
+def load_archive(world):
+    """archive.md: one rule per line, «- text [r7] · в архиве с 2026-12-20 · причина»."""
+    out = []
+    try:
+        with open(archive_path(world)) as fh:
+            for line in fh:
+                m = re.match(r"^- (.*?) \[([a-z]{1,2}\d+)\](?: · (.*))?$", line.rstrip("\n"))
+                if m:
+                    out.append({"id": m.group(2), "text": m.group(1), "note": m.group(3) or ""})
+    except OSError:
+        pass
+    return out
+
+
+def save_archive(world, items, title):
+    lines = ["# Архив правил: %s" % title, "",
+             "Правила, которые ушли из карты мира. Ничего не удалено: из окна «Правила» их можно вернуть.", ""]
+    lines += ["- %s [%s]%s" % (flat(a["text"]), a["id"], (" · " + a["note"]) if a.get("note") else "") for a in items]
+    write_atomic(archive_path(world), "\n".join(lines) + "\n")
+
+
+def real(path):
+    return os.path.realpath(expand(path))
+
+
+def read_file(path):
+    with open(real(path)) as fh:
+        return fh.read()
+
+
+def find_block(text):
+    """(start, end) line indexes of the block, end is the END line; None when the file has no block."""
+    lines = text.split("\n")
+    b = next((i for i, l in enumerate(lines) if BEGIN_RE.match(l.strip())), None)
+    if b is None:
+        return lines, None
+    e = next((i for i in range(b + 1, len(lines)) if lines[i].strip() == END), None)
+    if e is None:
+        return lines, None
+    return lines, (b, e)
+
+
+def parse_block(text):
+    """Block model: head lines, sections [{name, rules: [{id, text}]}]. text keeps the rule's own line breaks."""
+    lines, span = find_block(text)
+    if span is None:
+        return None
+    b, e = span
+    head, sections, cur, rule = [], [], None, None
+    for line in lines[b + 1:e]:
+        s = line.rstrip()
+        if s.startswith("### "):
+            cur = {"name": s[4:].strip(), "rules": []}
+            sections.append(cur)
+            rule = None
+        elif re.match(r"^[-*] ", s):
+            if cur is None:
+                cur = {"name": None, "rules": []}
+                sections.append(cur)
+            body = s[2:]
+            m = TAG_RE.search(body)
+            rule = {"id": m.group(1) if m else None, "text": TAG_RE.sub("", body)}
+            cur["rules"].append(rule)
+        elif s.startswith("  ") and s.strip() and rule is not None:
+            m = TAG_RE.search(s)
+            if m:
+                rule["id"] = m.group(1)
+            rule["text"] += "\n" + TAG_RE.sub("", s)
+        elif not s.strip():
+            rule = None
+            if not sections and head:
+                head.append("")
+        elif s.startswith("Архив правил:") or s.startswith("Archived rules:"):
+            rule = None
+        elif not sections:
+            head.append(s)
+            rule = None
+        else:
+            # a stray paragraph inside a section: keep it as a rule written by hand
+            if cur is None:
+                cur = {"name": None, "rules": []}
+                sections.append(cur)
+            m = TAG_RE.search(s)
+            rule = {"id": m.group(1) if m else None, "text": TAG_RE.sub("", s)}
+            cur["rules"].append(rule)
+    while head and not head[-1].strip():
+        head.pop()
+    return {"head": head, "sections": sections, "begin": lines[b].strip()}
+
+
+def render_block(block, world, archived_count, lang="ru"):
+    out = [block.get("begin") or BEGIN]
+    out += block.get("head") or []
+    first = True
+    for sec in block["sections"]:
+        if not sec["rules"] and sec.get("name"):
+            continue
+        if sec.get("name"):
+            if not first or block.get("head"):
+                out.append("")
+            out.append("### " + sec["name"])
+        elif not first:
+            out.append("")
+        first = False
+        for r in sec["rules"]:
+            text = r["text"].rstrip()
+            out.append("- %s%s" % (text, (" [%s]" % r["id"]) if r.get("id") else ""))
+    if archived_count:
+        out += ["", ("Archived rules: ~/.herdr/rules/%s/archive.md (%d)." if lang == "en" else
+                     "Архив правил: ~/.herdr/rules/%s/archive.md (%d).") % (world, archived_count)]
+    out.append(END)
+    return "\n".join(out)
+
+
+def block_text(path):
+    text = read_file(path)
+    lines, span = find_block(text)
+    if span is None:
+        return None
+    return "\n".join(lines[span[0]:span[1] + 1])
+
+
+def backup_once(meta, path):
+    """Before the first write to each map, a copy goes to ~/.backups."""
+    rp = real(path)
+    if meta["backed_up"].get(rp) and os.path.exists(meta["backed_up"][rp]):
+        return
+    os.makedirs(BACKUPS, exist_ok=True)
+    name = os.path.basename(os.path.dirname(rp)) + "-" + os.path.basename(rp)
+    dst = os.path.join(BACKUPS, "%s-before-rules-%s" % (name, time.strftime("%F-%H%M%S")))
+    shutil.copy2(rp, dst)
+    meta["backed_up"][rp] = dst
+
+
+def replace_block(path, new_block):
+    rp = real(path)
+    text = read_file(rp)
+    lines, span = find_block(text)
+    if span is None:
+        raise RuntimeError("no herdr:rules block in %s" % path)
+    b, e = span
+    write_atomic(rp, "\n".join(lines[:b] + new_block.split("\n") + lines[e + 1:]))
+
+
+def all_rules(block):
+    return [(sec, r) for sec in block["sections"] for r in sec["rules"]]
+
+
+def find_rule(block, rid):
+    for sec, r in all_rules(block):
+        if r.get("id") == rid:
+            return sec, r
+    return None, None
+
+
+# ---------------------------------------------------------------- the world: load, change, save with undo
+
+class World:
+    def __init__(self, cfg, wid):
+        self.cfg = cfg
+        self.id = wid
+        self.w = world_cfg(cfg, wid)
+        self.files = self.w["files"]
+        self.prefix = self.w.get("prefix", "r")
+        self.title = self.w.get("title", wid)
+        self.meta = load_meta(wid)
+        self.queue = load_queue(wid)
+        self.archive = load_archive(wid)
+        text = read_file(self.files[0])
+        self.block = parse_block(text)
+        if self.block is None:
+            raise RuntimeError("no herdr:rules block in %s" % self.files[0])
+        self.before = {"block": block_text(self.files[0]), "meta": json.dumps(self.meta, ensure_ascii=False),
+                       "queue": json.dumps(self.queue, ensure_ascii=False),
+                       "archive": json.dumps(self.archive, ensure_ascii=False)}
+        self.changed_block = False
+
+    def new_id(self):
+        used = {r["id"] for _, r in all_rules(self.block) if r.get("id")} | {a["id"] for a in self.archive}
+        n = max(self.meta.get("next", 1), 1)
+        while "%s%d" % (self.prefix, n) in used:
+            n += 1
+        self.meta["next"] = n + 1
+        return "%s%d" % (self.prefix, n)
+
+    def rule_meta(self, rid):
+        return self.meta["rules"].setdefault(rid, {"created": today().isoformat(), "quotes": [], "corrections": 0,
+                                                   "missed": 0, "triggers": [], "seen": 0})
+
+    def section(self, name):
+        name = (name or "").strip() or None
+        for sec in self.block["sections"]:
+            if (sec.get("name") or None) == name:
+                return sec
+        if name is None and self.block["sections"] and not self.block["sections"][0].get("name"):
+            return self.block["sections"][0]
+        sec = {"name": name, "rules": []}
+        self.block["sections"].append(sec)
+        return sec
+
+    def add_rule(self, text, section=None, quotes=None, triggers=None, top=False):
+        rid = self.new_id()
+        sec = self.section(section)
+        r = {"id": rid, "text": flat(text)}
+        if top:
+            sec["rules"].insert(0, r)
+        else:
+            sec["rules"].append(r)
+        m = self.rule_meta(rid)
+        m["text"] = r["text"]
+        m["quotes"] = list(quotes or [])
+        m["corrections"] = len(quotes or [])
+        m["triggers"] = list(triggers or []) or mechanical_triggers(text)
+        self.changed_block = True
+        return rid
+
+    def remove_rule(self, rid):
+        sec, r = find_rule(self.block, rid)
+        if r is None:
+            return None
+        sec["rules"].remove(r)
+        self.changed_block = True
+        return r
+
+    def to_archive(self, rid, note):
+        r = self.remove_rule(rid)
+        if r is None:
+            return False
+        self.archive = [a for a in self.archive if a["id"] != rid]
+        self.archive.append({"id": rid, "text": flat(r["text"]), "note": "в архиве с %s · %s" % (today().isoformat(), note)})
+        m = self.rule_meta(rid)
+        m["archived"] = today().isoformat()
+        return True
+
+    def restore(self, rid):
+        a = next((a for a in self.archive if a["id"] == rid), None)
+        if a is None:
+            return False
+        self.archive.remove(a)
+        m = self.rule_meta(rid)
+        sec = self.section(m.get("section_name"))
+        sec["rules"].append({"id": rid, "text": a["text"]})
+        m.pop("archived", None)
+        m["last_seen"] = today().isoformat()
+        self.changed_block = True
+        return True
+
+    def size(self):
+        return len(render_block(self.block, self.id, len(self.archive), self.w.get("lang", "ru")).encode())
+
+    def count(self):
+        return len(all_rules(self.block))
+
+    def save(self, action, detail=None):
+        """Write the block to every map file, the side files, a log line and an undo snapshot."""
+        for sec, r in all_rules(self.block):
+            if r.get("id"):
+                self.rule_meta(r["id"])["section_name"] = sec.get("name")
+        new_block = render_block(self.block, self.id, len(self.archive), self.w.get("lang", "ru"))
+        if self.changed_block or new_block != self.before["block"]:
+            for f in self.files:
+                if os.path.exists(real(f)) and block_text(f) is not None:
+                    backup_once(self.meta, f)
+                    replace_block(f, new_block)
+        write_json(meta_path(self.id), self.meta)
+        write_json(queue_path(self.id), self.queue)
+        save_archive(self.id, self.archive, self.title)
+        entry = {"ts": now_iso(), "action": action}
+        entry.update(detail or {})
+        os.makedirs(wdir(self.id), exist_ok=True)
+        with open(os.path.join(wdir(self.id), "log.jsonl"), "a") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        if action in OWNER_ACTIONS:
+            # undo restores the block, the archive, the rules this action touched and the answered queue item
+            old = json.loads(self.before["meta"])
+            touched = [rid for rid in set(old["rules"]) | set(self.meta["rules"])
+                       if json.dumps(old["rules"].get(rid), sort_keys=True) != json.dumps(self.meta["rules"].get(rid), sort_keys=True)]
+            old_rej = {json.dumps(r, sort_keys=True) for r in old.get("rejected") or []}
+            snap = {"ts": entry["ts"], "action": action, "detail": detail or {}, "block": self.before["block"],
+                    "after_block": new_block, "archive": self.before["archive"],
+                    "rules": {rid: old["rules"].get(rid) for rid in touched}, "next": old.get("next"),
+                    "rejected_added": [r for r in self.meta["rejected"] if json.dumps(r, sort_keys=True) not in old_rej],
+                    "queue_removed": [x for x in json.loads(self.before["queue"])["items"]
+                                      if x.get("id") not in {y.get("id") for y in self.queue["items"]}],
+                    "queue_added": [x.get("id") for x in self.queue["items"]
+                                    if x.get("id") not in {y.get("id") for y in json.loads(self.before["queue"])["items"]}]}
+            udir = os.path.join(wdir(self.id), "undo")
+            os.makedirs(udir, exist_ok=True)
+            write_json(os.path.join(udir, "%s-%d.json" % (time.strftime("%Y%m%d-%H%M%S"), os.getpid())), snap)
+            for old_snap in sorted(glob.glob(os.path.join(udir, "*.json")))[:-UNDO_KEEP]:
+                os.remove(old_snap)
+
+
+OWNER_ACTIONS = ("answer", "edit", "add", "archive", "restore")
+
+
+def mechanical_triggers(text):
+    """Trigger words a rule can be counted by without a model: `code spans`, paths, branch-like words."""
+    out = []
+    for m in re.findall(r"`([^`]{2,60})`", text or ""):
+        m = m.strip()
+        if "<" in m or "*" in m:
+            continue
+        out.append(m.split()[0] if len(m.split()) > 3 else m)
+    for w in re.findall(r"\b(release-[\w-]+|origin/[\w./-]+|[\w-]+\.(?:md|sql|json|yml|yaml|toml))\b", text or ""):
+        out.append(w)
+    seen, res = set(), []
+    for t in out:
+        k = t.lower()
+        if k not in seen and len(k) >= 3:
+            seen.add(k)
+            res.append(t)
+    return res[:6]
+
+
+# ---------------------------------------------------------------- state words and dump
+
+def state_word(m, created_default):
+    missed = m.get("missed") or 0
+    if missed:
+        return "не сработало %d %s" % (missed, plural(missed, "раз", "раза", "раз"))
+    last = m.get("last_seen") or m.get("created") or created_default
+    ds = days_since(last)
+    if m.get("triggers") and ds is not None and ds >= 30:
+        return "не встречалось %d дн." % ds
+    c = m.get("corrections") or 0
+    if c >= 2:
+        return "%d %s" % (c, plural(c, "поправка", "поправки", "поправок"))
+    if m.get("last_seen"):
+        return "встречалось " + mmdd(m["last_seen"])
+    ds = days_since(m.get("created"))
+    if ds is not None and ds < 7 and m.get("origin") != "seed":
+        return "новое"
+    return ""
+
+
+def dump_world(cfg, wid):
+    try:
+        W = World(cfg, wid)
+    except (OSError, RuntimeError) as e:
+        return {"world": wid, "title": world_cfg(cfg, wid).get("title", wid), "error": str(e)}
+    sections = []
+    for sec in W.block["sections"]:
+        rules = []
+        for r in sec["rules"]:
+            m = W.meta["rules"].get(r.get("id") or "", {})
+            rules.append({"id": r.get("id"), "text": flat(r["text"]), "state": state_word(m, None) if r.get("id") else "без номера",
+                          "quotes": (m.get("quotes") or [])[-5:], "triggers": m.get("triggers") or [],
+                          "corrections": m.get("corrections") or 0, "missed": m.get("missed") or 0,
+                          "last_seen": m.get("last_seen"), "created": m.get("created"), "check": m.get("check_wanted"),
+                          "fires_30d": fires(m), "fires_7d": fires(m, days=7)})
+        sections.append({"name": sec.get("name"), "rules": rules})
+    last = None
+    udir = os.path.join(wdir(wid), "undo")
+    snaps = sorted(glob.glob(os.path.join(udir, "*.json")))
+    if snaps:
+        s = load_json(snaps[-1], {})
+        last = {"action": s.get("action"), "ts": s.get("ts"), "detail": s.get("detail")}
+    items = []
+    for it in W.queue["items"]:
+        x = dict(it)
+        x["word"] = KIND_WORD.get(it.get("kind"), it.get("kind"))
+        x["answers"] = it.get("answers") or ANSWERS.get(it.get("kind"), ["да", "нет"])
+        items.append(x)
+    return {"world": wid, "title": W.title, "line_world": W.w.get("line_world"), "file": W.files[0],
+            "count": W.count(), "limit": LIMIT_RULES, "bytes": W.size(), "limit_bytes": LIMIT_BYTES,
+            "sections": sections, "queue": items, "archive": W.archive, "last": last,
+            "seen_once": len(W.meta.get("seen_once") or []),
+            "fires_days": len([d for d in W.meta.get("counted_days") or []
+                               if d >= (today() - dt.timedelta(days=FIRES_DAYS - 1)).isoformat()])}
+
+
+def cmd_dump(a):
+    cfg = config()
+    worlds = [a.world] if a.world else list(cfg["worlds"])
+    out = {"machine": cfg.get("machine"), "worlds": [dump_world(cfg, w) for w in worlds]}
+    print(json.dumps(out, ensure_ascii=False))
+
+
+# ---------------------------------------------------------------- answers and edits
+
+def queue_item(W, qid):
+    it = next((x for x in W.queue["items"] if str(x.get("id")) == str(qid)), None)
+    if it is None:
+        die("no queue item %s in %s" % (qid, W.id))
+    return it
+
+
+def reject_key(it):
+    return it.get("key") or norm(it.get("proposed") or it.get("text") or "")
+
+
+def apply_answer(W, it, choice, text=None):
+    kind = it.get("kind")
+    choice = (choice or "").strip().lower()
+    proposed = flat(text) if text else flat(it.get("proposed") or "")
+    msg = ""
+    if choice in ("нет", "no", "n"):
+        W.meta["rejected"].append({"key": reject_key(it), "kind": kind, "rule": it.get("rule"), "ts": today().isoformat()})
+        msg = "отклонено"
+    elif kind == "new":
+        if not proposed:
+            die("no text for the new rule")
+        rid = W.add_rule(proposed, it.get("section"), it.get("quotes"), it.get("triggers"))
+        W.rule_meta(rid)["origin"] = it.get("source") or "nightly"
+        if it.get("drop"):
+            W.to_archive(it["drop"], "уступило место %s" % rid)
+        msg = "добавлено %s" % rid
+    elif kind == "merge":
+        keep, *rest = it.get("rules") or [None]
+        sec, r = find_rule(W.block, keep)
+        if r is None:
+            die("rule %s is not in the map any more" % keep)
+        r["text"] = proposed or r["text"]
+        km = W.rule_meta(keep)
+        km["text"] = r["text"]
+        for other in rest:
+            om = W.meta["rules"].get(other, {})
+            km["quotes"] = (km.get("quotes") or []) + (om.get("quotes") or [])
+            km["corrections"] = (km.get("corrections") or 0) + (om.get("corrections") or 0)
+            km["triggers"] = list(dict.fromkeys((km.get("triggers") or []) + (om.get("triggers") or [])))[:8]
+            W.to_archive(other, "склеено в %s" % keep)
+        W.changed_block = True
+        msg = "склеено в %s" % keep
+    elif kind in ("archive", "ask"):
+        if choice in ("нужно", "keep"):
+            W.rule_meta(it["rule"])["last_seen"] = today().isoformat()
+            msg = "оставлено"
+        else:
+            W.to_archive(it["rule"], it.get("why") or "по решению владельца")
+            msg = "в архиве %s" % it["rule"]
+    elif kind == "conflict":
+        rid = it.get("rule")
+        if choice == "оставить":
+            W.rule_meta(rid)["exception"] = it.get("text")
+            msg = "оставлено как исключение"
+        elif choice == "убрать":
+            W.to_archive(rid, "спорило: " + clip(it.get("with") or "", 80))
+            msg = "в архиве %s" % rid
+        else:
+            if not proposed:
+                die("переписать: give --text")
+            edit_rule(W, rid, proposed)
+            msg = "переписано %s" % rid
+    elif kind == "link":
+        rid = it.get("rule")
+        if choice in ("в архив", "архив"):
+            W.to_archive(rid, "ссылка сломана: " + (it.get("link") or ""))
+            msg = "в архиве %s" % rid
+        else:
+            if not proposed:
+                die("поправить: give --text")
+            edit_rule(W, rid, proposed)
+            msg = "поправлено %s" % rid
+    elif kind == "missed":
+        rid = it.get("rule")
+        sec, r = find_rule(W.block, rid)
+        if r is None:
+            die("rule %s is not in the map any more" % rid)
+        if proposed:
+            r["text"] = proposed
+            W.rule_meta(rid)["text"] = proposed
+        sec["rules"].remove(r)
+        sec["rules"].insert(0, r)
+        W.changed_block = True
+        msg = "поднято и переписано %s" % rid
+    elif kind == "check":
+        rid = it.get("rule")
+        W.rule_meta(rid)["check_wanted"] = today().isoformat()
+        with open(os.path.join(wdir(W.id), "checks.md"), "a") as fh:
+            fh.write("- %s [%s]: сделать проверкой (хук, линтер или скрипт). Поправки: %s\n"
+                     % (it.get("text"), rid, "; ".join(q.get("text", "") for q in (it.get("quotes") or [])[-3:])))
+        msg = "записано в checks.md: self-improve предложит проверку"
+    else:
+        msg = "принято"
+    W.queue["items"] = [x for x in W.queue["items"] if x is not it]
+    return msg
+
+
+def edit_rule(W, rid, text):
+    sec, r = find_rule(W.block, rid)
+    if r is None:
+        die("no rule %s in %s" % (rid, W.id))
+    r["text"] = flat(text)
+    m = W.rule_meta(rid)
+    m["text"] = r["text"]
+    m["edited"] = today().isoformat()
+    if not m.get("triggers"):
+        m["triggers"] = mechanical_triggers(text)
+    W.changed_block = True
+
+
+def with_world(world, fn, action, as_json=False):
+    cfg = config()
+    with Lock(world):
+        try:
+            W = World(cfg, world)
+        except (OSError, RuntimeError) as e:
+            die(str(e))
+        detail = fn(W) or {}
+        W.save(action, detail)
+    write_world_line(cfg)
+    say({"ok": True, "detail": detail}, as_json, detail.get("msg", "готово"))
+
+
+def cmd_answer(a):
+    def fn(W):
+        it = queue_item(W, a.item)
+        before = None
+        if it.get("rule"):
+            _, r = find_rule(W.block, it["rule"])
+            before = flat(r["text"]) if r else None
+        msg = apply_answer(W, it, a.choice, a.text)
+        after = None
+        if it.get("rule"):
+            _, r = find_rule(W.block, it["rule"])
+            after = flat(r["text"]) if r else None
+        return {"msg": msg, "item": it, "choice": a.choice, "rule": it.get("rule"), "before": before, "after": after,
+                "quote": ((it.get("quotes") or [{}])[-1] or {}).get("text")}
+    with_world(a.world, fn, "answer", a.json)
+
+
+def cmd_edit(a):
+    def fn(W):
+        _, r = find_rule(W.block, a.rule)
+        before = flat(r["text"]) if r else None
+        edit_rule(W, a.rule, a.text)
+        return {"msg": "сохранено %s" % a.rule, "rule": a.rule, "before": before, "after": flat(a.text)}
+    with_world(a.world, fn, "edit", a.json)
+
+
+def cmd_add(a):
+    def fn(W):
+        rid = W.add_rule(a.text, a.section)
+        W.rule_meta(rid)["origin"] = "hand"
+        return {"msg": "добавлено %s" % rid, "rule": rid, "after": flat(a.text)}
+    with_world(a.world, fn, "add", a.json)
+
+
+def cmd_archive(a):
+    def fn(W):
+        if not W.to_archive(a.rule, a.why or "вручную"):
+            die("no rule %s" % a.rule)
+        return {"msg": "в архиве %s" % a.rule, "rule": a.rule}
+    with_world(a.world, fn, "archive", a.json)
+
+
+def cmd_restore(a):
+    def fn(W):
+        if not W.restore(a.rule):
+            die("no archived rule %s" % a.rule)
+        return {"msg": "возвращено %s" % a.rule, "rule": a.rule}
+    with_world(a.world, fn, "restore", a.json)
+
+
+def cmd_undo(a):
+    cfg = config()
+    with Lock(a.world):
+        W = World(cfg, a.world)
+        udir = os.path.join(wdir(a.world), "undo")
+        snaps = sorted(glob.glob(os.path.join(udir, "*.json")))
+        if not snaps:
+            die("nothing to undo in %s" % a.world)
+        snap = load_json(snaps[-1], {})
+        cur = block_text(W.files[0])
+        if snap.get("after_block") and cur != snap["after_block"]:
+            die("the map changed after that write (by hand, by an agent or at night): change the rule in the window instead")
+        if snap.get("block") and snap["block"] != cur:
+            for f in W.files:
+                if os.path.exists(real(f)) and block_text(f) is not None:
+                    replace_block(f, snap["block"])
+        for rid, m in (snap.get("rules") or {}).items():
+            if m is None:
+                W.meta["rules"].pop(rid, None)
+            else:
+                W.meta["rules"][rid] = m
+        added = {json.dumps(r, sort_keys=True) for r in snap.get("rejected_added") or []}
+        W.meta["rejected"] = [r for r in W.meta["rejected"] if json.dumps(r, sort_keys=True) not in added]
+        have = {x.get("id") for x in W.queue["items"]}
+        W.queue["items"] = [x for x in W.queue["items"] if x.get("id") not in set(snap.get("queue_added") or [])]
+        W.queue["items"] = [x for x in snap.get("queue_removed") or [] if x.get("id") not in have] + W.queue["items"]
+        write_json(meta_path(a.world), W.meta)
+        write_json(queue_path(a.world), W.queue)
+        save_archive(a.world, json.loads(snap["archive"]), W.title)
+        os.remove(snaps[-1])
+        with open(os.path.join(wdir(a.world), "log.jsonl"), "a") as fh:
+            fh.write(json.dumps({"ts": now_iso(), "action": "undo", "of": snap.get("action"), "of_ts": snap.get("ts"),
+                                 "msg": "отменено: " + ((snap.get("detail") or {}).get("msg") or snap.get("action") or "")},
+                                ensure_ascii=False) + "\n")
+    write_world_line(cfg)
+    say({"ok": True, "undone": snap.get("action"), "detail": snap.get("detail")}, a.json,
+        "отменено: %s" % ((snap.get("detail") or {}).get("msg") or snap.get("action")))
+
+
+def add_queue(W, kind, text, **kw):
+    """Add a review item unless the same thing is already queued or was rejected before."""
+    key = kw.get("key") or norm(kw.get("proposed") or text)
+    for x in W.queue["items"]:
+        if x.get("kind") == kind and (x.get("key") == key or (kw.get("rule") and x.get("rule") == kw.get("rule")
+                                                                and kind in ("archive", "ask", "link", "missed", "check", "conflict"))):
+            if kw.get("quotes"):
+                x["quotes"] = (x.get("quotes") or []) + kw["quotes"]
+            return None
+    for r in W.meta["rejected"]:
+        if r.get("kind") == kind and (r.get("key") == key or (kind in ("new", "merge") and similar(r.get("key", ""), key))):
+            return None
+    n = W.queue.get("next", 1)
+    W.queue["next"] = n + 1
+    it = {"id": "q%d" % n, "kind": kind, "text": clip(text, 400), "created": now_iso(), "key": key}
+    it.update({k: v for k, v in kw.items() if v not in (None, [], "") and k != "key"})
+    W.queue["items"].append(it)
+    return it
+
+
+def cmd_queue_add(a):
+    def fn(W):
+        it = add_queue(W, a.kind, a.text, rule=a.rule, proposed=a.proposed, source=a.source, key=a.key,
+                       section=a.section, why=a.why)
+        return {"msg": ("в очереди %s" % it["id"]) if it else "уже есть или отклонено", "item": it}
+    with_world(a.world, fn, "queue-add", a.json)
+
+
+def cmd_review(a):
+    cfg = config()
+    for wid in ([a.world] if a.world else list(cfg["worlds"])):
+        while True:
+            W = World(cfg, wid)
+            if not W.queue["items"]:
+                break
+            it = W.queue["items"][0]
+            ans = it.get("answers") or ANSWERS.get(it.get("kind"), ["да", "нет"])
+            print("\n%s · %s · %s" % (W.title, KIND_WORD.get(it["kind"], it["kind"]), it["text"]))
+            if it.get("proposed"):
+                print("  текст: " + it["proposed"])
+            for q in (it.get("quotes") or [])[-2:]:
+                print("  «%s» (%s)" % (clip(q.get("text"), 160), (q.get("ts") or "")[:10]))
+            choice = input("  %s, пропустить: Enter > " % " / ".join(ans)).strip()
+            if not choice:
+                break
+            text = None
+            if choice in ("переписать", "поправить"):
+                text = input("  новый текст > ").strip()
+            ns = argparse.Namespace(world=wid, item=it["id"], choice=choice, text=text, json=False)
+            cmd_answer(ns)
+
+
+# ---------------------------------------------------------------- sessions (the owner's messages of a day)
+
+def sessions_for(day):
+    """Sessions of one day: [{id, agent, cwd, day, msgs: [{ts, role, text}], tools}]."""
+    lo = dt.datetime.combine(day, dt.time()).astimezone()
+    return sessions_between(lo, lo + dt.timedelta(days=1))
+
+
+def local_day(ts):
+    return ts.astimezone().date().isoformat()
+
+
+def sessions_between(lo, hi):
+    """Sessions between two times, one entry per session and local day (a session that runs past midnight
+    is two entries with the same id). Uses bin/herdr-sessions (the shared reader) when it is here, else reads
+    the files itself."""
+    hs = os.path.join(os.path.dirname(os.path.realpath(__file__)), "herdr-sessions")
+    if not os.path.exists(hs):
+        hs = shutil.which("herdr-sessions") or ""
+    if hs:
+        try:
+            hours = int((now() - lo).total_seconds() // 3600) + 1
+            r = subprocess.run([sys.executable, "-I", hs, "recent", "--since", "%dh" % hours, "--kinds", "human,reply,tool"],
+                               capture_output=True, text=True, timeout=900)
+            if r.returncode == 0:
+                by = {}
+                for line in r.stdout.splitlines():
+                    try:
+                        e = json.loads(line)
+                    except ValueError:
+                        continue
+                    ts = parse_ts(e.get("t"))
+                    if ts is None or ts < lo or ts >= hi:
+                        continue
+                    day = local_day(ts)
+                    s = by.setdefault((e.get("session"), day), {"id": e.get("session"), "agent": e.get("agent"), "day": day,
+                                                                "cwd": e.get("cwd") or "", "msgs": [], "tools": []})
+                    s["cwd"] = e.get("cwd") or s["cwd"]
+                    if e.get("kind") == "human":
+                        t = _human(e.get("text"))
+                        if t:
+                            s["msgs"].append({"ts": ts.isoformat(), "role": "user", "text": t})
+                    elif e.get("kind") == "reply" and e.get("text"):
+                        s["msgs"].append({"ts": ts.isoformat(), "role": "assistant", "text": e["text"]})
+                    elif e.get("kind") == "tool":
+                        s["tools"].append(str(e.get("cmd") or " ".join(e.get("paths") or []) or e.get("tool") or "")[:400])
+                out = [s for s in by.values() if any(m["role"] == "user" for m in s["msgs"])]
+                for s in out:
+                    s["msgs"].sort(key=lambda m: m["ts"])
+                return out
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return read_codex(lo, hi) + read_claude(lo, hi)
+
+
+def ckey(c):
+    t = parse_ts(c["ts"])
+    return "%s|%s" % (c["session"], t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") if t else c["ts"])
+
+
+def _text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        if any(isinstance(p, dict) and p.get("type") == "tool_result" for p in content):
+            return None
+        return "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text"))
+    return None
+
+
+def _human(t):
+    t = (t or "").strip()
+    if not t or t.startswith(SKIP_PREFIX) or "<system-reminder>" in t[:200]:
+        return None
+    return t
+
+
+def recent_files(pattern, lo):
+    cutoff = lo.timestamp() - 3600
+    out = []
+    for p in glob.glob(pattern, recursive=True):
+        try:
+            if os.path.getmtime(p) >= cutoff:
+                out.append(p)
+        except OSError:
+            pass
+    return out
+
+
+def _day_bucket(days, base, ts):
+    day = local_day(ts)
+    if day not in days:
+        days[day] = {"id": base["id"], "agent": base["agent"], "day": day, "cwd": base["cwd"], "msgs": [], "tools": []}
+    s = days[day]
+    s["cwd"] = base["cwd"] or s["cwd"]
+    return s
+
+
+def _with_user(days, base):
+    out = []
+    for s in days.values():
+        s["id"] = base["id"]
+        s["cwd"] = s["cwd"] or base["cwd"]
+        if any(m["role"] == "user" for m in s["msgs"]):
+            out.append(s)
+    return out
+
+
+def read_codex(lo, hi):
+    out = []
+    for path in recent_files(os.path.join(HOME, ".codex", "sessions", "**", "*.jsonl"), lo):
+        base = {"id": os.path.basename(path), "agent": "codex", "cwd": ""}
+        days = {}
+        skip = False
+        seen = set()
+        with open(path, errors="replace") as fh:
+            for line in fh:
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                typ, p = o.get("type"), o.get("payload") or {}
+                if typ == "session_meta":
+                    base["id"] = p.get("id") or base["id"]
+                    base["cwd"] = p.get("cwd") or ""
+                    if p.get("originator") == "codex_exec" or isinstance(p.get("source"), dict):
+                        skip = True
+                        break
+                    continue
+                ts = parse_ts(o.get("timestamp"))
+                if ts is None or ts < lo or ts >= hi:
+                    continue
+                if typ == "turn_context" and p.get("cwd"):
+                    base["cwd"] = p["cwd"]
+                it = p.get("item") if isinstance(p.get("item"), dict) else {}
+                if (typ == "event_msg" and p.get("type") == "user_message") or it.get("type") == "UserMessage":
+                    t = _human(p.get("message") if p.get("type") == "user_message" else _text(it.get("content")))
+                    if t and t[:200] not in seen:
+                        seen.add(t[:200])
+                        _day_bucket(days, base, ts)["msgs"].append({"ts": ts.isoformat(), "role": "user", "text": t})
+                elif typ == "response_item" and p.get("type") == "message" and p.get("role") == "assistant":
+                    t = _text(p.get("content"))
+                    if t and t.strip():
+                        _day_bucket(days, base, ts)["msgs"].append({"ts": ts.isoformat(), "role": "assistant", "text": t})
+                elif typ == "response_item" and p.get("type") in ("function_call", "custom_tool_call"):
+                    _day_bucket(days, base, ts)["tools"].append(str(p.get("arguments") or p.get("input") or "")[:400])
+                elif it.get("type") == "CommandExecution":
+                    c = it.get("command")
+                    _day_bucket(days, base, ts)["tools"].append((" ".join(c) if isinstance(c, list) else str(c or ""))[:400])
+        if not skip:
+            out += _with_user(days, base)
+    return out
+
+
+def read_claude(lo, hi):
+    out = []
+    for path in recent_files(os.path.join(HOME, ".claude", "projects", "*", "*.jsonl"), lo):
+        base = {"id": os.path.basename(path)[:-6], "agent": "claude", "cwd": ""}
+        days = {}
+        auto = False
+        with open(path, errors="replace") as fh:
+            for line in fh:
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if o.get("type") not in ("user", "assistant") or o.get("isSidechain"):
+                    continue
+                if o.get("entrypoint") in ("sdk-cli", "sdk-ts", "sdk-py"):
+                    auto = True
+                    break
+                ts = parse_ts(o.get("timestamp"))
+                if ts is None or ts < lo or ts >= hi:
+                    continue
+                base["cwd"] = o.get("cwd") or base["cwd"]
+                s = _day_bucket(days, base, ts)
+                msg = o.get("message") or {}
+                if o["type"] == "user":
+                    if o.get("isMeta"):
+                        continue
+                    t = _human(_text(msg.get("content")))
+                    if t:
+                        s["msgs"].append({"ts": ts.isoformat(), "role": "user", "text": t})
+                else:
+                    for part in msg.get("content") or []:
+                        if not isinstance(part, dict):
+                            continue
+                        if part.get("type") == "text" and part.get("text", "").strip():
+                            s["msgs"].append({"ts": ts.isoformat(), "role": "assistant", "text": part["text"]})
+                        elif part.get("type") == "tool_use":
+                            s["tools"].append(json.dumps(part.get("input") or {}, ensure_ascii=False)[:400])
+        if not auto:
+            out += _with_user(days, base)
+    return out
+
+
+def world_of(cfg, cwd):
+    best, blen = None, -1
+    for wid, w in cfg["worlds"].items():
+        for root in w.get("roots") or []:
+            r = real(root)
+            if cwd and (cwd == r or cwd.startswith(r.rstrip("/") + "/")) and len(r) > blen:
+                best, blen = wid, len(r)
+    return best
+
+
+def common_world(cfg):
+    return next((wid for wid, w in cfg["worlds"].items() if not w.get("roots")), None)
+
+
+# ---------------------------------------------------------------- the nightly pass
+
+PROMPT = """Ты разбираешь поправки владельца агентам (Claude, Codex) за день и ведёшь короткие списки правил.
+Ничего не меняй в файлах и не запускай команды: только ответь одним JSON-объектом, без текста вокруг.
+
+Миры и их правила (номер в скобках):
+{rules}
+
+Видели один раз (ждут повтора, id s…):
+{seen}
+
+Поправки за день (id c…; «до» это последняя реплика агента перед поправкой, «после» его ответ):
+{corrections}
+
+Для каждой поправки выбери одно:
+- "once": разовая правка по ходу дела, правилом не станет (опечатка, конкретный файл, вкус в одном месте);
+- "new": новое правило для мира; текст 1 строка до 200 знаков, в стиле списка, в повелительном наклонении, без отсылок к этому дню;
+- "same": то же, что существующее правило rule (агент его нарушил или повторил ту же ситуацию);
+- "seen": то же, что s… из «видели один раз».
+world: id мира, к которому правило относится; общее для всех проектов правило идёт в мир {common}.
+triggers: 1-4 слова-признака ситуации, которые встречаются в командах или тексте сессии (release-stage, glab mr create, payslip); пусто, если таких слов нет.
+always: true, если в поправке есть «всегда», «никогда», «я же говорил» или явное требование навсегда.
+
+Дополнительно:
+- "merges": пары правил одного мира с одним смыслом, с готовым общим текстом;
+- "conflicts": новое или существующее правило спорит с другим правилом (в том числе общим): какое, с чем, в чём спор;
+- "rewrite": для каждого "same" текст правила в виде «когда …, то …», поднятый так, чтобы агент не пропустил;
+- "triggers_for": для правил без слов-признаков из списка выше предложи 1-3 слова (только если они правда видны в командах).
+
+Формат ответа:
+{{"items": [{{"c": "c1", "verdict": "once|new|same|seen", "world": "...", "rule": "r12", "seen": "s1", "text": "...", "section": "...", "triggers": ["..."], "always": false}}],
+ "merges": [{{"world": "...", "rules": ["r12", "r19"], "text": "..."}}],
+ "conflicts": [{{"world": "...", "rule": "r12", "with": "g3 или путь", "text": "в чём спор"}}],
+ "rewrite": [{{"world": "...", "rule": "r12", "text": "когда …, то …"}}],
+ "triggers_for": [{{"world": "...", "rule": "r3", "triggers": ["..."]}}]}}
+"""
+
+
+def run_model(cfg, prompt):
+    argv = (cfg.get("model") or {}).get("argv")
+    if not argv:
+        raise RuntimeError("no model in worlds.json")
+    r = subprocess.run([expand(x) for x in argv], input=prompt, capture_output=True, text=True, timeout=900)
+    out = r.stdout or ""
+    m = re.search(r"\{.*\}", out, re.S)
+    if r.returncode != 0 and not m:
+        raise RuntimeError("model exit %d: %s" % (r.returncode, (r.stderr or out)[-300:]))
+    if not m:
+        raise RuntimeError("model gave no JSON")
+    for cand in (m.group(0), out[out.rfind("{\"items\""):] if "{\"items\"" in out else ""):
+        try:
+            return json.loads(cand)
+        except ValueError:
+            continue
+    raise RuntimeError("model JSON does not parse")
+
+
+def find_corrections(sessions):
+    out = []
+    for s in sessions:
+        msgs = s["msgs"]
+        for i, m in enumerate(msgs):
+            if m["role"] != "user" or len(m["text"]) > 1500:
+                continue
+            if not CORRECTION.search(m["text"]):
+                continue
+            prev = next((x["text"] for x in reversed(msgs[:i]) if x["role"] == "assistant"), "")
+            if not prev:
+                continue  # the first message of a session is a task, not a correction
+            nxt = next((x["text"] for x in msgs[i + 1:] if x["role"] == "assistant"), "")
+            out.append({"session": s["id"], "agent": s["agent"], "cwd": s["cwd"], "ts": m["ts"], "text": m["text"].strip(),
+                        "before": clip(prev, 400), "after": clip(nxt, 300), "strong": bool(STRONG.search(m["text"]))})
+    return out
+
+
+def situation_counts(worlds, sessions, cfg):
+    """For each rule with trigger words: in how many of today's sessions of its world the situation came up."""
+    hits = {}
+    for s in sessions:
+        sw = world_of(cfg, s["cwd"])
+        blob = ("\n".join(m["text"] for m in s["msgs"]) + "\n" + "\n".join(s.get("tools") or [])).lower()
+        for W in worlds.values():
+            if W.w.get("roots") and sw != W.id:
+                continue
+            for _, r in all_rules(W.block):
+                rid = r.get("id")
+                if not rid:
+                    continue
+                trig = W.meta["rules"].get(rid, {}).get("triggers") or []
+                if any(t.lower() in blob for t in trig if len(t) >= 3):
+                    hits.setdefault((W.id, rid), set()).add(s["id"])
+    return hits
+
+
+def record_hits(W, day, counts):
+    """One counted day for a world: counts = {rule id: sessions of that day whose text or commands hit the rule's
+    trigger words}. Re-counting a day replaces it. Per-day numbers live in rules.json as hits {day: n}; days older
+    than the window drop off, so fires_30d is always the sum over the last FIRES_DAYS days that were counted."""
+    d = day if isinstance(day, str) else day.isoformat()
+    for _, r in all_rules(W.block):
+        rid = r.get("id")
+        if not rid:
+            continue
+        m = W.rule_meta(rid)
+        hits = m.setdefault("hits", {})
+        n = counts.get(rid, 0)
+        if n:
+            hits[d] = n
+            m["last_seen"] = max(m.get("last_seen") or "", d)
+        else:
+            hits.pop(d, None)
+    days = set(W.meta.get("counted_days") or [])
+    days.add(d)
+    W.meta["counted_days"] = sorted(days)
+
+
+def fires(m, ref=None, days=FIRES_DAYS):
+    """Sessions that hit a rule's triggers in the last `days` days up to ref (a session counts once per day)."""
+    lo = ((ref or today()) - dt.timedelta(days=days - 1)).isoformat()
+    return sum(n for d, n in (m.get("hits") or {}).items() if d >= lo)
+
+
+def prune_hits(W, ref=None):
+    lo = ((ref or today()) - dt.timedelta(days=FIRES_DAYS - 1)).isoformat()
+    W.meta["counted_days"] = [d for d in W.meta.get("counted_days") or [] if d >= lo]
+    for rid, m in W.meta["rules"].items():
+        if m.get("hits"):
+            m["hits"] = {d: n for d, n in sorted(m["hits"].items()) if d >= lo}
+        if "hits" in m or m.get("triggers"):
+            m["fires_30d"] = fires(m, ref)
+
+
+def day_counts(worlds, sessions, cfg):
+    """{world: {day: {rule: sessions}}} for sessions that carry their local day."""
+    by_day = {}
+    for s in sessions:
+        by_day.setdefault(s.get("day"), []).append(s)
+    out = {wid: {} for wid in worlds}
+    for day, ss in by_day.items():
+        for wid in worlds:
+            out[wid].setdefault(day, {})
+        for (wid, rid), sids in situation_counts(worlds, ss, cfg).items():
+            out[wid][day][rid] = len(sids)
+    return out
+
+
+def cmd_recount(a):
+    """Count the last N days again from the session files, no model: fires per rule and day. Writes only the
+    side file rules.json (and a log line); world maps are not touched."""
+    cfg = config()
+    wids = [a.world] if a.world else list(cfg["worlds"])
+    for w in wids:
+        world_cfg(cfg, w)
+    days = max(1, min(int(a.days or FIRES_DAYS), FIRES_DAYS))
+    ref = today()
+    lo = dt.datetime.combine(ref - dt.timedelta(days=days - 1), dt.time()).astimezone()
+    hi = dt.datetime.combine(ref + dt.timedelta(days=1), dt.time()).astimezone()
+    t0 = time.time()
+    sessions = sessions_between(lo, hi)
+    locks = [Lock(w) for w in wids]
+    for l in locks:
+        l.__enter__()
+    out = {"days": days, "sessions": len({s["id"] for s in sessions}), "session_days": len(sessions), "worlds": {}}
+    try:
+        worlds = {}
+        for wid in wids:
+            try:
+                worlds[wid] = World(cfg, wid)
+            except (OSError, RuntimeError) as e:
+                out["worlds"][wid] = {"error": str(e)}
+        counts = day_counts(worlds, sessions, cfg)
+        for wid, W in worlds.items():
+            for i in range(days):
+                d = (ref - dt.timedelta(days=i)).isoformat()
+                record_hits(W, d, counts[wid].get(d, {}))
+            prune_hits(W, ref)
+            fired = {r["id"]: W.meta["rules"].get(r["id"], {}).get("fires_30d") or 0 for _, r in all_rules(W.block) if r.get("id")}
+            out["worlds"][wid] = {"fires_30d": {k: v for k, v in fired.items() if v}, "silent": [k for k, v in fired.items() if not v]}
+            if not a.dry_run:
+                write_json(meta_path(wid), W.meta)
+                with open(os.path.join(wdir(wid), "log.jsonl"), "a") as fh:
+                    fh.write(json.dumps({"ts": now_iso(), "action": "recount", "days": days}, ensure_ascii=False) + "\n")
+    finally:
+        for l in locks:
+            l.__exit__()
+    out["seconds"] = round(time.time() - t0, 1)
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def link_problems(W):
+    """Paths, branches and commands in rule texts, checked without a model."""
+    roots = [real(r) for r in W.w.get("roots") or []] + [os.path.dirname(real(W.files[0]))]
+    out = []
+    for _, r in all_rules(W.block):
+        for span in re.findall(r"`([^`]+)`", r["text"]):
+            span = span.strip()
+            if re.search(r"[<>*{}$|]", span) or " " in span and not re.match(r"^[a-z][\w-]*( |$)", span):
+                continue
+            first = span.split()[0]
+            if re.search(r"/|\.(md|json|sql|py|sh|yml|yaml|toml)$", first) and not first.startswith(("http", "-")):
+                p = first.rstrip("/.,")
+                if p.startswith("origin/"):
+                    if not branch_exists(roots, p[len("origin/"):]):
+                        out.append((r, span, "нет ветки %s" % p))
+                    continue
+                cands = [expand(p)] if p.startswith(("~", "/")) else [os.path.join(x, p) for x in roots]
+                cands += glob.glob(os.path.join(roots[0], "*", p)) if not p.startswith(("~", "/")) and roots else []
+                if not any(os.path.exists(c) for c in cands) and "/" in p:
+                    out.append((r, span, "нет файла %s" % p))
+            elif " " in span and re.match(r"^[a-z][\w.-]*$", first) and len(first) >= 2:
+                if shutil.which(first) is None and first not in ("cd", "export", "set", "go", "task", "npm") \
+                        and not os.path.exists(os.path.join(HOME, ".local", "bin", first)):
+                    out.append((r, span, "нет команды %s" % first))
+    return out
+
+
+def branch_exists(roots, branch):
+    for root in roots:
+        for g in glob.glob(os.path.join(root, "*", ".git"))[:60] + [os.path.join(root, ".git")]:
+            repo = os.path.dirname(g)
+            if not os.path.exists(g):
+                continue
+            r = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "-q", "refs/remotes/origin/" + branch],
+                               capture_output=True)
+            if r.returncode == 0:
+                return True
+    return False
+
+
+def number_hand_lines(W):
+    """A line without a number is a rule written by hand: it gets a number now."""
+    done = []
+    for sec, r in all_rules(W.block):
+        if not r.get("id"):
+            r["id"] = W.new_id()
+            m = W.rule_meta(r["id"])
+            m["origin"] = "hand"
+            m["text"] = flat(r["text"])
+            m["triggers"] = mechanical_triggers(r["text"])
+            W.changed_block = True
+            done.append(r["id"])
+        else:
+            m = W.rule_meta(r["id"])
+            if m.get("text") and flat(m["text"]) != flat(r["text"]):
+                m["edited_by_hand"] = today().isoformat()
+            m["text"] = flat(r["text"])
+    return done
+
+
+def quote_of(c):
+    return {"ts": c["ts"], "text": clip(c["text"], 300), "session": c["session"], "agent": c["agent"], "cwd": c["cwd"]}
+
+
+def nightly(a):
+    cfg = config()
+    day = dt.date.fromisoformat(a.date) if a.date else today()
+    log = {"date": day.isoformat(), "worlds": {}}
+    locks = {wid: Lock(wid) for wid in cfg["worlds"]}
+    for l in locks.values():
+        l.__enter__()
+    try:
+        worlds = {}
+        for wid in cfg["worlds"]:
+            try:
+                worlds[wid] = World(cfg, wid)
+            except (OSError, RuntimeError) as e:
+                log["worlds"][wid] = {"error": str(e)}
+        for W in worlds.values():
+            numbered = number_hand_lines(W)
+            log["worlds"].setdefault(W.id, {})["numbered"] = numbered
+
+        sessions = sessions_for(day)
+        log["sessions"] = len(sessions)
+
+        # situations: when did each rule's situation come up; per-day counts keep fires_30d rolling
+        todays = {wid: {} for wid in worlds}
+        for (wid, rid), sids in situation_counts(worlds, sessions, cfg).items():
+            m = worlds[wid].rule_meta(rid)
+            m["last_seen"] = max(m.get("last_seen") or "", day.isoformat())
+            m["seen"] = (m.get("seen") or 0) + len(sids)
+            todays[wid][rid] = len(sids)
+        for wid, W in worlds.items():
+            record_hits(W, day, todays[wid])
+            prune_hits(W, max(day, today()))
+
+        # corrections -> model -> queue
+        corr = find_corrections(sessions)
+        # a correction is looked at once, even when the pass runs again for the same day
+        done = {}
+        for W in worlds.values():
+            done.update(W.meta.get("processed") or {})
+        corr = [c for c in corr if ckey(c) not in done]
+        log["corrections"] = len(corr)
+        common = common_world(cfg)
+        if corr and not a.no_model and worlds:
+            corr = corr[:30]
+            for i, c in enumerate(corr):
+                c["id"] = "c%d" % (i + 1)
+                c["world"] = world_of(cfg, c["cwd"]) or common
+            seen_list = []
+            for W in worlds.values():
+                for i, s in enumerate(W.meta.get("seen_once") or []):
+                    seen_list.append(("s%d" % (len(seen_list) + 1), W.id, i, s))
+            rules_txt = []
+            for W in worlds.values():
+                rules_txt.append("## %s (%s)%s" % (W.id, W.title, " · общие" if W.id == common else ""))
+                for sec, r in all_rules(W.block):
+                    trig = W.meta["rules"].get(r.get("id") or "", {}).get("triggers") or []
+                    rules_txt.append("- [%s] %s%s%s" % (r.get("id"), ("%s: " % sec["name"]) if sec.get("name") else "",
+                                                       clip(r["text"], 300), (" (признаки: %s)" % ", ".join(trig)) if trig else " (без признаков)"))
+            prompt = PROMPT.format(
+                rules="\n".join(rules_txt),
+                seen="\n".join("- [%s] мир %s: %s" % (sid, wid, s["text"]) for sid, wid, _, s in seen_list) or "(пусто)",
+                corrections="\n\n".join("[%s] мир %s, %s, папка %s\nдо: %s\nпоправка: %s\nпосле: %s"
+                                        % (c["id"], c["world"], c["agent"], c["cwd"], c["before"], clip(c["text"], 700), c["after"])
+                                        for c in corr),
+                common=common or "-")
+            if a.dry_run:
+                log["prompt_bytes"] = len(prompt.encode())
+            try:
+                ans = {} if a.dry_run else run_model(cfg, prompt)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                ans = {}
+                log["model_error"] = str(e)
+            by_c = {c["id"]: c for c in corr}
+            seen_map = {sid: (wid, i, s) for sid, wid, i, s in seen_list}
+            promoted = set()
+            for it in ans.get("items") or []:
+                c = by_c.get(it.get("c"))
+                if not c:
+                    continue
+                v = it.get("verdict")
+                wid = it.get("world") if it.get("world") in worlds else c["world"]
+                if wid not in worlds:
+                    continue
+                W = worlds[wid]
+                q = quote_of(c)
+                if v == "same" and it.get("rule"):
+                    rid = it["rule"]
+                    if find_rule(W.block, rid)[1] is None:
+                        continue
+                    m = W.rule_meta(rid)
+                    m["quotes"] = (m.get("quotes") or []) + [q]
+                    m["corrections"] = (m.get("corrections") or 0) + 1
+                    existed = (m.get("created") or "9999") < day.isoformat()
+                    if existed:
+                        m["missed"] = (m.get("missed") or 0) + 1
+                        rw = next((x.get("text") for x in ans.get("rewrite") or [] if x.get("rule") == rid), None)
+                        if m["missed"] >= 2:
+                            add_queue(W, "check", "%s: поправка повторилась %d-й раз, правило не помогает, сделать проверкой (хук, линтер, скрипт)"
+                                      % (rid, m["missed"] + 1), rule=rid, quotes=[q], source="nightly")
+                        else:
+                            add_queue(W, "missed", "%s не сработало: %s" % (rid, clip(find_rule(W.block, rid)[1]["text"], 160)),
+                                      rule=rid, proposed=rw, quotes=[q], source="nightly")
+                elif v == "seen" and it.get("seen") in seen_map and \
+                        c["session"] not in {x.get("session") for x in seen_map[it["seen"]][2].get("quotes") or []}:
+                    swid, idx, s = seen_map[it["seen"]]
+                    SW = worlds[swid]
+                    quotes = (s.get("quotes") or []) + [q]
+                    add_queue(SW, "new", it.get("text") or s["text"], proposed=it.get("text") or s["text"],
+                              section=it.get("section") or s.get("section"), quotes=quotes,
+                              triggers=it.get("triggers") or s.get("triggers"), source="nightly")
+                    promoted.add((swid, idx))
+                elif v == "new" and it.get("text"):
+                    if it.get("always") or c["strong"]:
+                        add_new(W, it, [q])
+                    elif not any(similar(x.get("text"), it["text"]) or q["session"] in {y.get("session") for y in x.get("quotes") or []}
+                                 and q["ts"] in {y.get("ts") for y in x.get("quotes") or []} for x in W.meta["seen_once"]):
+                        W.meta["seen_once"].append({"text": flat(it["text"]), "section": it.get("section"),
+                                                    "triggers": it.get("triggers") or [], "quotes": [q],
+                                                    "until": (day + dt.timedelta(days=SEEN_ONCE_DAYS)).isoformat()})
+            for swid, idx in sorted(promoted, key=lambda x: -x[1]):
+                del worlds[swid].meta["seen_once"][idx]
+            for mg in ans.get("merges") or []:
+                W = worlds.get(mg.get("world"))
+                rs = [r for r in mg.get("rules") or [] if W and find_rule(W.block, r)[1]]
+                if W and len(rs) >= 2 and mg.get("text"):
+                    add_queue(W, "merge", "склеить %s: %s" % (" и ".join(rs), mg["text"]), rules=rs, proposed=mg["text"],
+                              key="merge:" + ",".join(sorted(rs)), source="nightly")
+            for cf in ans.get("conflicts") or []:
+                W = worlds.get(cf.get("world"))
+                if W and cf.get("rule") and find_rule(W.block, cf["rule"])[1] and not W.rule_meta(cf["rule"]).get("exception"):
+                    add_queue(W, "conflict", "%s спорит с %s: %s" % (cf["rule"], cf.get("with"), cf.get("text")),
+                              rule=cf["rule"], key="conflict:%s:%s" % (cf["rule"], cf.get("with")), source="nightly")
+            for tf in ans.get("triggers_for") or []:
+                W = worlds.get(tf.get("world"))
+                if W and tf.get("rule") and find_rule(W.block, tf["rule"])[1]:
+                    m = W.rule_meta(tf["rule"])
+                    if not m.get("triggers"):
+                        m["triggers"] = [t for t in tf.get("triggers") or [] if isinstance(t, str)][:4]
+
+        if not a.dry_run and corr and common in worlds and not log.get("model_error"):
+            pm = worlds[common].meta.setdefault("processed", {})
+            for c in corr:
+                pm[ckey(c)] = day.isoformat()
+            for k in [k for k, v in pm.items() if days_since(v) is not None and days_since(v) > 40]:
+                del pm[k]
+        for W in worlds.values():
+            # seen once: forget after 30 days
+            W.meta["seen_once"] = [s for s in W.meta.get("seen_once") or [] if (s.get("until") or "9999") >= day.isoformat()]
+            # broken paths, branches, commands
+            for r, span, why in link_problems(W):
+                add_queue(W, "link", "%s: %s (в правиле `%s`)" % (r["id"], why, span), rule=r["id"], link=span,
+                          key="link:%s:%s" % (r["id"], span), source="nightly")
+            # archive: unused 60 days (rules with trigger words); ask every 90 days for rules without them
+            auto = []
+            for sec, r in list(all_rules(W.block)):
+                rid = r.get("id")
+                if not rid:
+                    continue
+                m = W.rule_meta(rid)
+                last = max(m.get("last_seen") or "", m.get("created") or "", m.get("edited") or "")
+                ds = days_since(last)
+                if ds is None:
+                    continue
+                if m.get("triggers") and ds >= ARCHIVE_DAYS:
+                    W.to_archive(rid, "не встречалось %d дн." % ds)
+                    auto.append(rid)
+                elif not m.get("triggers") and ds >= ASK_DAYS and (not m.get("asked") or days_since(m["asked"]) >= ASK_DAYS):
+                    m["asked"] = day.isoformat()
+                    add_queue(W, "ask", "%s: ещё нужно? У правила нет слов-признаков, %d дн. без поправок: %s"
+                              % (rid, ds, clip(r["text"], 140)), rule=rid, source="nightly")
+            log["worlds"].setdefault(W.id, {})["archived"] = auto
+            # over the limit: ask for a pair (add the newest, drop the least seen)
+            if W.count() > LIMIT_RULES or W.size() > LIMIT_BYTES:
+                log["worlds"][W.id]["over_limit"] = [W.count(), W.size()]
+            for it in W.queue["items"]:
+                if it.get("kind") == "new" and not it.get("drop") and (W.count() >= LIMIT_RULES or W.size() > LIMIT_BYTES - 300):
+                    victim = least_seen(W)
+                    if victim:
+                        it["drop"] = victim
+                        it["text"] = "добавить и убрать в архив %s (%s): %s" % (
+                            victim, state_word(W.rule_meta(victim), None) or "редко встречается", it.get("proposed") or it["text"])
+            log["worlds"][W.id]["queue"] = len(W.queue["items"])
+            if not a.dry_run:
+                W.save("nightly", {"date": day.isoformat(), "numbered": log["worlds"][W.id].get("numbered"),
+                                   "archived": auto})
+    finally:
+        for l in locks.values():
+            l.__exit__()
+    if not a.dry_run:
+        write_world_line(cfg)
+        with open(os.path.join(BASE, "nightly.log"), "a") as fh:
+            fh.write(json.dumps(dict(log, ts=now_iso()), ensure_ascii=False) + "\n")
+    print(json.dumps(log, ensure_ascii=False))
+
+
+def add_new(W, it, quotes):
+    for _, r in all_rules(W.block):
+        if similar(r["text"], it["text"]):
+            m = W.rule_meta(r["id"])
+            m["quotes"] = (m.get("quotes") or []) + quotes
+            m["corrections"] = (m.get("corrections") or 0) + len(quotes)
+            return
+    add_queue(W, "new", it["text"], proposed=flat(it["text"]), section=it.get("section"), quotes=quotes,
+              triggers=it.get("triggers") or [], source="nightly")
+
+
+def least_seen(W):
+    best, bd = None, -1
+    for _, r in all_rules(W.block):
+        m = W.rule_meta(r["id"])
+        ds = days_since(m.get("last_seen") or m.get("created")) or 0
+        if ds > bd:
+            best, bd = r["id"], ds
+    return best
+
+
+# ---------------------------------------------------------------- world line, digest, open, install
+
+def write_world_line(cfg):
+    items = []
+    for wid, w in cfg["worlds"].items():
+        q = load_queue(wid)
+        n = len(q["items"])
+        if not n:
+            continue
+        common = not w.get("roots")
+        text = "%s: %d к проверке" % ("общие правила" if common else "правила", n)
+        argv = ["herdr-rules", "open", "--world", wid]
+        if cfg.get("machine_name"):
+            argv += ["--machine", cfg["machine_name"]]
+        items.append({"id": "rules-%s%s" % (cfg.get("machine", ""), wid), "world": w.get("line_world") or wid,
+                      "kind": "rules", "text": text, "action": {"cmd": argv, "local": True}, "level": "info"})
+    path = os.path.join(STATE, "world-line.d", "rules.json")
+    write_json(path, {"updated": now_iso(), "items": items})
+
+
+def cmd_world_line(a):
+    write_world_line(config())
+    print(open(os.path.join(STATE, "world-line.d", "rules.json")).read().strip())
+
+
+def cmd_digest(a):
+    """One line for the Monday self-improve digest, from the logs of every world on this machine."""
+    cfg = config()
+    since = a.since or (today() - dt.timedelta(days=7)).isoformat()
+    out = []
+    for wid, w in cfg["worlds"].items():
+        added = merged = archived = rewritten = 0
+        missed = {}
+        try:
+            with open(os.path.join(wdir(wid), "log.jsonl")) as fh:
+                for line in fh:
+                    try:
+                        e = json.loads(line)
+                    except ValueError:
+                        continue
+                    if (e.get("ts") or "")[:10] < since:
+                        continue
+                    msg = (e.get("msg") or "")
+                    if e.get("action") == "answer":
+                        if msg.startswith("добавлено"):
+                            added += 1
+                        elif msg.startswith("склеено"):
+                            merged += 1
+                        elif msg.startswith("в архиве"):
+                            archived += 1
+                        elif msg.startswith(("переписано", "поднято", "поправлено")):
+                            rewritten += 1
+                    elif e.get("action") == "add":
+                        added += 1
+                    elif e.get("action") == "archive":
+                        archived += 1
+                    elif e.get("action") == "nightly":
+                        archived += len(e.get("archived") or [])
+        except OSError:
+            pass
+        meta = load_meta(wid)
+        for rid, m in meta["rules"].items():
+            if (m.get("missed") or 0) >= 2:
+                missed[rid] = m["missed"]
+        q = len(load_queue(wid)["items"])
+        parts = ["+%d" % added] + (["склеено %d" % merged] if merged else []) + (["в архив %d" % archived] if archived else []) \
+            + (["переписано %d" % rewritten] if rewritten else []) \
+            + ["%s не сработало %d %s" % (r, n, plural(n, "раз", "раза", "раз")) for r, n in sorted(missed.items())] \
+            + (["%d к проверке" % q] if q else [])
+        out.append({"world": wid, "title": w.get("title", wid), "line": "%s: за неделю %s" % (w.get("title", wid), ", ".join(parts)),
+                    "queue": q})
+    if a.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        for o in out:
+            print(o["line"])
+
+
+def cmd_open(a):
+    """Ask the Herdr window to show the rules of a world: a request file the mod watches, then mod.open if it is closed."""
+    app = os.environ.get("HERDR_APP_HOME") or os.path.join(HOME, ".config", "herdr-app")
+    d = os.path.join(app, ".cache", "rules")
+    os.makedirs(d, exist_ok=True)
+    write_json(os.path.join(d, "open.json"), {"world": a.world, "machine": a.machine or None, "rule": a.rule or None, "ts": time.time()})
+    try:
+        st = json.loads(subprocess.run(["herdr-app", "status"], capture_output=True, text=True, timeout=10).stdout or "{}")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        st = {}
+    if "rules" not in (st.get("overlays") or []):
+        subprocess.run(["herdr-app", "do", "mod.open", "--name", "rules"], capture_output=True, check=False)
+
+
+def cmd_install_remote(a):
+    """Copy this script (and the notebook wrapper, when asked) to another machine's ~/.local/bin."""
+    me = os.path.realpath(__file__)
+    for src, dst in [(me, ".local/bin/herdr-rules")] + ([(os.path.join(os.path.dirname(me), "herdr-notebook"), ".local/bin/db")]
+                                                        if a.notebook else []):
+        with open(src) as fh:
+            r = subprocess.run(["hc", "file", "write", "--on", a.machine, dst], stdin=fh, capture_output=True, text=True)
+        if r.returncode != 0:
+            die("hc file write %s: %s" % (dst, r.stderr.strip()))
+        subprocess.run(["hc", "exec", "--on", a.machine, "chmod", "755", dst], check=True)
+        print("%s -> %s:~/%s" % (os.path.basename(src), a.machine, dst))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="herdr-rules", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    _add = sub.add_parser
+    sub.add_parser = lambda name, **kw: _add(name, parents=[common], **kw)
+    p = sub.add_parser("dump"); p.add_argument("--world")
+    p = sub.add_parser("answer"); p.add_argument("world"); p.add_argument("item"); p.add_argument("choice"); p.add_argument("--text")
+    p = sub.add_parser("edit"); p.add_argument("world"); p.add_argument("rule"); p.add_argument("--text", required=True)
+    p = sub.add_parser("add"); p.add_argument("world"); p.add_argument("--text", required=True); p.add_argument("--section")
+    p = sub.add_parser("archive"); p.add_argument("world"); p.add_argument("rule"); p.add_argument("--why")
+    p = sub.add_parser("restore"); p.add_argument("world"); p.add_argument("rule")
+    p = sub.add_parser("undo"); p.add_argument("world")
+    p = sub.add_parser("queue-add"); p.add_argument("world"); p.add_argument("--kind", required=True); p.add_argument("--text", required=True)
+    for f in ("--rule", "--proposed", "--source", "--key", "--section", "--why"):
+        p.add_argument(f)
+    p = sub.add_parser("review"); p.add_argument("--world")
+    p = sub.add_parser("nightly"); p.add_argument("--date"); p.add_argument("--no-model", action="store_true"); p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("recount"); p.add_argument("--days", type=int, default=FIRES_DAYS); p.add_argument("--world"); p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("digest"); p.add_argument("--since")
+    sub.add_parser("world-line")
+    p = sub.add_parser("open"); p.add_argument("--world", required=True); p.add_argument("--machine"); p.add_argument("--rule")
+    p = sub.add_parser("install-remote"); p.add_argument("machine"); p.add_argument("--notebook", action="store_true")
+    a = ap.parse_args()
+    fn = {"dump": cmd_dump, "answer": cmd_answer, "edit": cmd_edit, "add": cmd_add, "archive": cmd_archive,
+          "restore": cmd_restore, "undo": cmd_undo, "queue-add": cmd_queue_add, "review": cmd_review, "nightly": nightly,
+          "recount": cmd_recount, "digest": cmd_digest, "world-line": cmd_world_line, "open": cmd_open, "install-remote": cmd_install_remote}[a.cmd]
+    fn(a)
+
+
+if __name__ == "__main__":
+    main()

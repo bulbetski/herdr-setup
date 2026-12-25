@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""herdr-pulse: a word per working agent on every machine, and what each open task's agents never opened.
+
+Run every minute on the Mac (launchd com.zakhar.herdr-pulse). Each run:
+  - asks herdr-sessions for the pulse here and on each agent machine (`hc exec --on`), and writes
+    ~/.herdr/state/pulse.json: {"updated", "terminals": {"<hc address>": {"word", "since", ...}}}, addresses as the
+    Mac's hc gives them (t6y, wb/t4q). Words: «тихо 9м», «по кругу», «ждёт команду: go test ./...». A terminal that is
+    fine is not in the file. A word that stays keeps its first "since".
+  - «пока тебя не было»: the world of the space in focus; on coming back to it after an hour or more (another world,
+    or the computer idle), ~/.herdr/state/world-line.d/away.json gets one item for 20 minutes: what changed in its
+    tasks' stops (MR review notes among them) and how many of its agents finished. State: away-state.json.
+  - every 5 minutes: read coverage of every open task (namespaces of mods/tasks/config.json), into
+    ~/.herdr/state/coverage/<task>.json {"not_opened": [...], "text": "не открыл: 2 из 5", "editing", ...}.
+    "text" is empty while there is nothing to say (no sessions yet, or everything opened).
+
+  herdr-pulse              one run
+  herdr-pulse --coverage   one run, coverage too, whatever the time
+Read-only for agents and sessions; writes only under ~/.herdr/state.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+APP = os.path.join(HOME, ".config/herdr-app")
+STATE = os.path.join(HOME, ".herdr/state")
+SESSIONS = os.path.join(APP, "bin/herdr-sessions")
+COVERAGE_EVERY = 300
+
+
+def tool(name):
+    return shutil.which(name) or os.path.join(HOME, ".local/bin", name)
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w") as h:
+        json.dump(data, h, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def run(args, timeout=90):
+    try:
+        r = subprocess.run([sys.executable, SESSIONS] + args, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, "timeout"
+    if r.returncode != 0:
+        return None, (r.stderr or r.stdout).strip()[-300:]
+    try:
+        return json.loads(r.stdout), None
+    except ValueError:
+        return None, r.stdout[-300:]
+
+
+def machines():
+    """hc machines that run agents: the ones that have an agent terminal now (wb), connected."""
+    try:
+        ls = json.loads(subprocess.run([tool("hc"), "ls", "--json"], capture_output=True, text=True, timeout=20).stdout or "{}")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    up = {m["name"] for m in ls.get("machines", []) if m.get("state") == "connected"}
+    used = set()
+    for t in ls.get("terminals", []):
+        a = t.get("address", "")
+        if "/" in a and any(w in (t.get("agent") or "") for w in ("claude", "codex")):
+            used.add(a.split("/")[0])
+    return sorted(used & up)
+
+
+def same_kind(a, b):
+    return (a or "").split(" ")[0].rstrip(":") == (b or "").split(" ")[0].rstrip(":")
+
+
+def do_pulse():
+    path = os.path.join(STATE, "pulse.json")
+    try:
+        with open(path) as h:
+            prev = json.load(h).get("terminals", {})
+    except (OSError, ValueError):
+        prev = {}
+    terms, errors = {}, {}
+    data, err = run(["pulse"])
+    if data:
+        terms.update(data.get("terminals", {}))
+    elif err:
+        errors["mac"] = err
+    for m in machines():
+        data, err = run(["--on", m, "pulse", "--write", "--prefix", m + "/"])
+        if data:
+            terms.update(data.get("terminals", {}))
+        elif err:
+            errors[m] = err
+    for k, v in terms.items():
+        p = prev.get(k)
+        if p and same_kind(p.get("word"), v.get("word")) and p.get("since"):
+            v["since"] = min(p["since"], v.get("since") or p["since"])
+    out = {"updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "terminals": terms}
+    if errors:
+        out["errors"] = errors
+    write_json(path, out)
+    return out
+
+
+def do_coverage(force=False):
+    stamp = os.path.join(STATE, "coverage", ".last")
+    try:
+        if not force and time.time() - os.path.getmtime(stamp) < COVERAGE_EVERY:
+            return None
+    except OSError:
+        pass
+    conf_path = os.path.join(APP, "mods/tasks/config.json")
+    if not os.path.exists(conf_path):
+        conf_path = os.path.join(APP, "mods/tasks/config.example.json")
+    try:
+        with open(conf_path) as h:
+            conf = json.load(h)
+    except (OSError, ValueError):
+        return None
+    found, failed = {}, False
+    for ns in (conf.get("namespaces") or {}).values():
+        root = ns.get("tasks")
+        if not root:
+            continue
+        args = (["--on", ns["machine"]] if ns.get("machine") else []) + ["coverage", "--root", root]
+        data, err = run(args, timeout=180)
+        if data is None:
+            failed = True
+            continue
+        for key, v in data.items():
+            v["machine"] = ns.get("machine") or ""
+            found[key] = v
+    d = os.path.join(STATE, "coverage")
+    for key, v in found.items():
+        write_json(os.path.join(d, key.replace("/", "_") + ".json"), v)
+    if not failed:  # a machine that didn't answer keeps its files
+        for n in os.listdir(d) if os.path.isdir(d) else []:
+            if n.endswith(".json") and n[:-5] not in {k.replace("/", "_") for k in found}:
+                os.remove(os.path.join(d, n))
+    os.makedirs(d, exist_ok=True)
+    with open(stamp, "w") as h:
+        h.write(str(time.time()))
+    return found
+
+
+# ---------- «пока тебя не было» ----------
+
+AWAY_MIN = 3600        # away this long from a world (or from the computer) makes a return
+AWAY_SHOW = 20 * 60    # the item stays this long after the return
+NS_WORLD = {"wb": "wb", "dd": "dd", "personal": "pe"}
+
+
+def idle_seconds():
+    try:
+        out = subprocess.run(["ioreg", "-c", "IOHIDSystem", "-d", "4"], capture_output=True, text=True, timeout=10).stdout
+        for line in out.splitlines():
+            if "HIDIdleTime" in line:
+                return int(line.split()[-1]) / 1e9
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return 0.0
+
+
+def tasks_conf():
+    for n in ("config.json", "config.example.json"):
+        try:
+            with open(os.path.join(APP, "mods/tasks", n)) as h:
+                return json.load(h)
+        except (OSError, ValueError):
+            continue
+    return {}
+
+
+def world_of_space(sp, conf):
+    """wb, dd, pe or hd for a Herdr space: by its machine, else by its folder under a namespace's repos or tasks root."""
+    m = sp.get("machine")
+    folder = sp.get("folder") or ""
+    for ns, x in (conf.get("namespaces") or {}).items():
+        if (x.get("machine") or None) != (m or None):
+            continue
+        if m:
+            return NS_WORLD.get(ns, ns)
+        for root in (x.get("repos"), x.get("tasks")):
+            r = os.path.expanduser(root or "")
+            if r and folder.startswith(r):
+                return NS_WORLD.get(ns, ns)
+    if not m and folder.startswith(APP):
+        return "hd"
+    return None
+
+
+def focused_world(conf):
+    try:
+        st = json.loads(subprocess.run([tool("herdr-app"), "status"], capture_output=True, text=True, timeout=15).stdout or "{}")
+        ls = json.loads(subprocess.run([tool("herdr-app"), "ls"], capture_output=True, text=True, timeout=15).stdout or "{}")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    sp = next((x for x in ls.get("spaces", []) if x.get("id") == st.get("space")), None)
+    return world_of_space(sp, conf) if sp else None
+
+
+def plural(n, one, few, many):
+    n10, n100 = n % 10, n % 100
+    return one if n10 == 1 and n100 != 11 else few if 2 <= n10 <= 4 and not 12 <= n100 <= 14 else many
+
+
+def away_summary(world, since, conf):
+    """Short parts of what happened in a world since then: stop changes of its tasks (MR review notes among them),
+    agents that finished. Read-only."""
+    parts = []
+    nss = [ns for ns, w in NS_WORLD.items() if w == world and ns in (conf.get("namespaces") or {})]
+    changes = []
+    for ns in nss:
+        try:
+            r = subprocess.run([sys.executable, os.path.join(APP, "bin/herdr-task"), "ls", "--ns", ns], capture_output=True, text=True, timeout=120)
+            tasks = json.loads(r.stdout or "[]")
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            tasks = []
+        for m in tasks:
+            if m.get("done"):
+                continue
+            for h in m.get("flow_history") or []:
+                if (h.get("at") or 0) / 1000.0 > since and h.get("source") != "manual":
+                    changes.append((h["at"], m.get("key"), h))
+    changes.sort(key=lambda x: -x[0])
+    seen_keys = set()
+    for _at, key, h in changes:
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        note = re.sub(r"^\S+ (!\d+):? ?", r"\1 ", (h.get("note") or "").strip()) or "%s → %s" % (h.get("stop"), h.get("to"))
+        parts.append("%s %s" % (key, note[:70]))
+    # agents of this world that finished their turn while you were away
+    machine = next(((conf["namespaces"][ns].get("machine") or "") for ns in nss), "")
+    data, _err = run((["--on", machine] if machine else []) + ["live"], timeout=60)
+    done = 0
+    for t in data or []:
+        if t.get("status") in ("done", "idle") and since < (t.get("mtime") or 0):
+            if machine or world_of_space({"machine": None, "folder": t.get("cwd") or ""}, conf) == world:
+                done += 1
+    if done:
+        parts.append("закончили %d %s" % (done, plural(done, "агент", "агента", "агентов")))
+    return parts
+
+
+def do_away():
+    now = time.time()
+    path = os.path.join(STATE, "away-state.json")
+    try:
+        with open(path) as h:
+            st = json.load(h)
+    except (OSError, ValueError):
+        st = {}
+    seen = st.get("last_seen", {})
+    items = [x for x in st.get("items", []) if x.get("until", 0) > now]
+    conf = tasks_conf()
+    idle = idle_seconds()
+    cur = focused_world(conf)
+    if cur and idle < 120:
+        prev = seen.get(cur)
+        if prev and now - prev >= AWAY_MIN and not any(x["world"] == cur for x in items):
+            parts = away_summary(cur, prev, conf)
+            if parts:
+                since = time.strftime("%H:%M", time.localtime(prev))
+                more = " · ещё %d" % (len(parts) - 3) if len(parts) > 3 else ""
+                items.append({"id": "away:" + cur, "world": cur, "kind": "away", "level": "info", "action": None,
+                              "text": "пока тебя не было (с %s): %s%s" % (since, " · ".join(parts[:3]), more),
+                              "parts": parts, "since": prev, "until": now + AWAY_SHOW})
+    if cur:
+        seen[cur] = now - idle
+    st = {"last_seen": seen, "current": cur, "items": items}
+    write_json(path, st)
+    out = {"updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+           "items": [{k: v for k, v in x.items() if k not in ("until", "since")} for x in items]}
+    write_json(os.path.join(STATE, "world-line.d/away.json"), out)
+    return out
+
+
+def main():
+    force = "--coverage" in sys.argv
+    p = do_pulse()
+    try:
+        do_away()
+    except Exception as e:  # never let it stop the pulse
+        sys.stderr.write("away: %s\n" % e)
+    c = do_coverage(force)
+    if sys.stdout.isatty() or force:
+        print(json.dumps({"pulse": p, "coverage": {k: v.get("text") for k, v in (c or {}).items()}}, ensure_ascii=False, indent=1))
+
+
+if __name__ == "__main__":
+    main()

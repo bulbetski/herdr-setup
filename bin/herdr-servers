@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""herdr-servers: watch the client servers, read-only, and say something only when one is in trouble.
+
+Servers and their sites come from the setup-map machine files: a file whose machine is an hc machine and whose
+"about" names https:// sites is a client server (the VPN server names none, so it is not watched, but it is the second
+place sites are opened from).
+
+  - sites, every run (10 min): HTTP from the Mac and from the VPN server (`hc exec --on <vpn> curl`). A site is down
+    when it gives 5xx or no answer. If only one place fails, the text says which.
+  - docker and disk, every 30 min: one `hc exec --on <server>` with docker ps -a and df: containers restarting,
+    unhealthy or exited with an error; disk over 85%.
+  - certificates, once a day: days left on each site's certificate; under 14 is a problem.
+  - a problem shows after two failed checks in a row. /opt/<app>/.deploying on the server (or a container started
+    less than 10 minutes ago) silences that server while it deploys.
+
+Writes ~/.herdr/state/world-line.d/server.json: items for problems only (world pe), and "machines": a passport per
+server ("docker: meat-miniapp, opt-app-1, opt-postgres-1") for the machine node. Its own memory: ~/.herdr/state/servers.json.
+
+  herdr-servers            one run
+  herdr-servers --all      docker, disk and certificates too, whatever the time
+  herdr-servers open M     the click on an item: show the space already open on server M, or open one
+Never changes anything on the servers.
+"""
+import glob
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import urllib.request
+
+HOME = os.path.expanduser("~")
+APP = os.path.join(HOME, ".config/herdr-app")
+STATE = os.path.join(HOME, ".herdr/state")
+OUT = os.path.join(STATE, "world-line.d/server.json")
+MEM = os.path.join(STATE, "servers.json")
+WORLD = "pe"
+DISK_MAX = 85
+CERT_DAYS = 14
+DOCKER_EVERY = 30 * 60
+CERT_EVERY = 24 * 3600
+
+
+def hc():
+    return shutil.which("hc") or os.path.join(HOME, ".local/bin/hc")
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w") as h:
+        json.dump(data, h, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def load(path, default):
+    try:
+        with open(path) as h:
+            return json.load(h)
+    except (OSError, ValueError):
+        return default
+
+
+def servers():
+    """[{machine, title, sites}] from setup-map; and the VPN server's machine name (a file without sites whose
+    title or id says vpn)."""
+    out, vpn = [], None
+    for f in sorted(glob.glob(os.path.join(APP, "mods/setup-map/machines/*.json"))):
+        d = load(f, {})
+        m = d.get("machine")
+        if not m or m == "wb":
+            continue
+        sites = re.findall(r"https://[^\s,)»]+", d.get("about") or "")
+        if sites:
+            out.append({"machine": m, "title": d.get("title") or m, "sites": [s.rstrip(".") for s in sites]})
+        elif "vpn" in os.path.basename(f).lower():
+            vpn = m
+    return out, vpn
+
+
+def short_name(s):
+    return re.sub(r"^https://", "", s).split("/")[0]
+
+
+def http_mac(url):
+    """HTTP code from here (curl: the Python of python.org has no CA certificates); 0 when no answer."""
+    try:
+        r = subprocess.run(["curl", "-s", "-o", "/dev/null", "-m", "15", "--noproxy", "*", "-w", "%{http_code}", url],
+                           capture_output=True, text=True, timeout=30)
+        return int(r.stdout.strip() or 0)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return 0
+
+
+def http_remote(machine, urls):
+    if not machine or not urls:
+        return {}
+    script = "for u in %s; do printf '%%s %%s\\n' \"$u\" \"$(curl -s -o /dev/null -m 15 -w '%%{http_code}' \"$u\")\"; done" % " ".join("'%s'" % u for u in urls)
+    try:
+        r = subprocess.run([hc(), "exec", "--on", machine, "sh", "-c", script], capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return {}
+    out = {}
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            out[parts[0]] = int(parts[1]) if parts[1].isdigit() else 0
+    return out
+
+
+def down(code):
+    return code == 0 or code >= 500
+
+
+def cert_days(host):
+    ctx = ssl.create_default_context()
+    if not ctx.get_ca_certs() and os.path.exists("/etc/ssl/cert.pem"):
+        ctx.load_verify_locations("/etc/ssl/cert.pem")
+    try:
+        with socket.create_connection((host, 443), timeout=10) as s:
+            with ctx.wrap_socket(s, server_hostname=host) as t:
+                na = t.getpeercert().get("notAfter")
+        return int((ssl.cert_time_to_seconds(na) - time.time()) // 86400)
+    except ssl.SSLCertVerificationError as e:
+        # Python's CA list can lack a root the system trusts (GlobalSign Root R46 is one): ask curl, which uses the
+        # system's trust store, and read the date with openssl. Only when curl rejects it too is it really bad.
+        try:
+            r = subprocess.run(["curl", "-sS", "-o", "/dev/null", "--max-time", "15", "-w", "%{ssl_verify_result}",
+                                "https://%s/" % host], capture_output=True, text=True, timeout=20)
+            if r.returncode == 0 and r.stdout.strip() == "0":
+                d = subprocess.run(["sh", "-c", 'openssl s_client -connect "$1:443" -servername "$1" </dev/null 2>/dev/null'
+                                    ' | openssl x509 -noout -enddate', "sh", host], capture_output=True, text=True, timeout=20)
+                na = d.stdout.strip().partition("=")[2]
+                if na:
+                    return int((ssl.cert_time_to_seconds(na) - time.time()) // 86400)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return "bad: %s" % (e.verify_message or e)
+    except Exception:
+        return None
+
+
+DOCKER_SH = r"""
+for f in /opt/*/.deploying; do [ -e "$f" ] && echo "DEPLOYING $f"; done
+docker ps -a --format '{{.Names}}|{{.Status}}|{{.Image}}|{{.RunningFor}}' 2>/dev/null | sed 's/^/C /'
+df -P / | tail -1 | awk '{print "DISK", $5}'
+"""
+
+
+def docker_check(machine):
+    try:
+        r = subprocess.run([hc(), "exec", "--on", machine, "sh", "-c", DOCKER_SH], capture_output=True, text=True, timeout=90)
+    except subprocess.TimeoutExpired:
+        return None
+    if r.returncode != 0 and not r.stdout:
+        return None
+    res = {"containers": [], "disk": None, "deploying": False, "fresh": False}
+    for line in r.stdout.splitlines():
+        if line.startswith("DEPLOYING"):
+            res["deploying"] = True
+        elif line.startswith("DISK"):
+            try:
+                res["disk"] = int(line.split()[1].rstrip("%"))
+            except (IndexError, ValueError):
+                pass
+        elif line.startswith("C "):
+            name, status, image, _for = (line[2:].split("|") + ["", "", "", ""])[:4]
+            res["containers"].append({"name": name, "status": status, "image": image})
+            if re.match(r"Up (\d+|About a) (seconds?|minutes?)$", status.split(" (")[0]):
+                m = re.match(r"Up (\d+) minutes?", status)
+                if "second" in status or (m and int(m.group(1)) < 10) or "About a minute" in status:
+                    res["fresh"] = True
+    return res
+
+
+def container_problems(cs):
+    out = []
+    for c in cs:
+        s = c["status"]
+        if s.startswith("Restarting"):
+            out.append(("restart:" + c["name"], "%s перезапускается" % c["name"]))
+        elif "unhealthy" in s:
+            out.append(("unhealthy:" + c["name"], "%s нездоров" % c["name"]))
+        else:
+            m = re.match(r"Exited \((\d+)\)", s)
+            if m and m.group(1) != "0":
+                out.append(("exited:" + c["name"], "%s упал (код %s)" % (c["name"], m.group(1))))
+    return out
+
+
+def run(all_checks=False):
+    now = time.time()
+    mem = load(MEM, {})
+    fails = mem.get("fails", {})
+    last = mem.get("last", {})
+    cache = mem.get("cache", {})
+    srv, vpn = servers()
+    problems = {}   # key -> {text, machine}
+    passports = {}
+
+    urls = [s for x in srv for s in x["sites"]]
+    from_vpn = http_remote(vpn, urls)
+    for x in srv:
+        m = x["machine"]
+        for u in x["sites"]:
+            a = http_mac(u)
+            b = from_vpn.get(u) if vpn else None
+            host = short_name(u)
+            if down(a) and (b is None or down(b)):
+                code = a or b or 0
+                problems["site:" + host] = {"machine": m, "text": "%s: сайт %s" % (host, code if code else "не отвечает")}
+            elif down(a):
+                problems["site-mac:" + host] = {"machine": m, "text": "%s: с Мака не открывается, с VPN-сервера ок" % host}
+            elif b is not None and down(b):
+                problems["site-vpn:" + host] = {"machine": m, "text": "%s: с VPN-сервера не открывается, с Мака ок" % host}
+
+    deploying = set()
+    if all_checks or now - last.get("docker", 0) >= DOCKER_EVERY:
+        for x in srv:
+            d = docker_check(x["machine"])
+            cache.setdefault("docker", {})[x["machine"]] = d
+        last["docker"] = now
+    for x in srv:
+        m = x["machine"]
+        dk = cache.get("docker") or {}
+        d = dk.get(m)
+        if d is None:
+            if m in dk:  # checked and got no answer
+                problems["reach:" + m] = {"machine": m, "text": "%s: не ответил на проверку" % m}
+            continue
+        if d.get("deploying") or d.get("fresh"):
+            deploying.add(m)
+        names = [c["name"] for c in d["containers"] if c["status"].startswith("Up")]
+        passports[m] = {"title": x["title"], "text": "docker: " + ", ".join(names) if names else "docker: нет контейнеров",
+                        "disk": d.get("disk"), "checked": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last.get("docker", now)))}
+        for key, text in container_problems(d["containers"]):
+            problems[key + "@" + m] = {"machine": m, "text": text}
+        if d.get("disk") is not None and d["disk"] > DISK_MAX:
+            problems["disk:" + m] = {"machine": m, "text": "%s: диск %d%%" % (m, d["disk"])}
+
+    if all_checks or now - last.get("certs", 0) >= CERT_EVERY:
+        certs = {}
+        for x in srv:
+            for u in x["sites"]:
+                certs[short_name(u)] = cert_days(short_name(u))
+        cache["certs"] = certs
+        last["certs"] = now
+    for x in srv:
+        for u in x["sites"]:
+            host = short_name(u)
+            days = (cache.get("certs") or {}).get(host)
+            if isinstance(days, int) and days < CERT_DAYS:
+                problems["cert:" + host] = {"machine": x["machine"], "text": "сертификат %s %d дн." % (host, days)}
+            elif isinstance(days, str):
+                problems["cert:" + host] = {"machine": x["machine"], "text": "сертификат %s не проходит проверку" % host}
+
+    # two failures in a row before it shows; deploys silence their server
+    items = []
+    new_fails = {}
+    for key, p in problems.items():
+        n = fails.get(key, 0) + 1
+        new_fails[key] = n
+        if p["machine"] in deploying and not key.startswith("cert:"):
+            continue
+        if n >= 2:
+            items.append({"id": "server:" + key, "world": WORLD, "kind": "server", "text": p["text"], "machine": p["machine"],
+                          "action": {"cmd": [os.path.abspath(__file__), "open", p["machine"]]},
+                          "level": "attention"})
+    mem = {"fails": new_fails, "last": last, "cache": cache}
+    write_json(MEM, mem)
+    data = {"updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "items": items, "machines": passports,
+            "pending": sorted(k for k, v in new_fails.items() if v < 2)}
+    write_json(OUT, data)
+    return data
+
+
+def open_space(machine):
+    """The click on a server item: show the space already open on that server for it, or open one (docker ps, df)."""
+    app = shutil.which("herdr-app") or os.path.join(HOME, ".local/bin/herdr-app")
+    try:
+        spaces = json.loads(subprocess.run([app, "ls"], capture_output=True, text=True, timeout=15).stdout or "{}").get("spaces", [])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        spaces = []
+    old = next((s for s in spaces if s.get("machine") == machine and s.get("name") == machine), None)
+    if old:
+        subprocess.run([app, "do", "space.select", json.dumps({"id": old["id"]})], capture_output=True, timeout=15)
+        return
+    subprocess.run([app, "do", "space.new", json.dumps({"machine": machine, "name": machine,
+                                                         "argv": ["sh", "-c", "docker ps -a; df -h /; exec bash -l"]})],
+                   capture_output=True, timeout=30)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["open"] and len(sys.argv) > 2:
+        open_space(sys.argv[2])
+        sys.exit(0)
+    data = run("--all" in sys.argv)
+    if sys.stdout.isatty():
+        print(json.dumps(data, ensure_ascii=False, indent=1))

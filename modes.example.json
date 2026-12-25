@@ -1,0 +1,14 @@
+{
+  "modes": [
+    { "id": "work", "name": "Work", "icon": "briefcase", "color": "#ae3ec9",
+      "keys": ["work", "work-server"],
+      "panels": ["inbox", "spaces", "tasks", "reviews", "worklog"],
+      "menu": ["settings", "rules", "deploys"],
+      "hide_key": true },
+    { "id": "home", "name": "Personal", "icon": "house", "color": "#2b8a3e",
+      "keys": ["home"],
+      "panels": ["inbox", "spaces", "tasks", "worklog"],
+      "menu": ["settings", "setup", "rules"],
+      "default": true }
+  ]
+}

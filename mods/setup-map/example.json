@@ -1,0 +1,19 @@
+{
+  "title": "My server",
+  "machine": "vps",
+  "order": 9,
+  "about": "What this machine is for. Copy this file to machines/<name>.json; \"machine\" is the hc machine name (hc machine ls), null for this computer.",
+  "items": [
+    {
+      "id": "nginx",
+      "group": "Web",
+      "name": "nginx",
+      "what": "What it does and why it is set up this way.",
+      "where": ["/etc/nginx/sites-available/example.conf", "/var/www/example"],
+      "check": "systemctl is-active --quiet nginx && echo running || { echo 'not running'; exit 1; }",
+      "fix": "systemctl restart nginx",
+      "fix_label": "Restart",
+      "notes": "Check exit codes: 0 ok, 1 broken, 2 needs attention, 3 just a fact. First output line is the status, the rest the details."
+    }
+  ]
+}

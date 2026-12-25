@@ -1,0 +1,5 @@
+{
+  "place": "none",
+  "title": "Files",
+  "overlay": { "kind": "popup", "at": "top", "offset": 46, "width": 780, "height": 0.68 }
+}

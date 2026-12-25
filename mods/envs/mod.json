@@ -1,0 +1,2 @@
+{ "place": "none", "title": "Окружения", "overlay": { "kind": "dialog", "width": 900, "height": 640 },
+  "palette": [{ "title": "Окружения", "command": "mod.open", "args": { "name": "envs" }, "words": "envs окружения release-stage main prod задачи сервисы" }] }

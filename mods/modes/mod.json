@@ -1,0 +1,5 @@
+{ "place": "none", "title": "modes", "palette": [
+  { "title": "Показ экрана: скрыть или показать рабочий режим", "command": "modes.hide", "words": "скрыть hide wb privacy share screen демо режим" },
+  { "title": "Следующий режим", "command": "modes.next", "words": "mode next режим" },
+  { "title": "Предыдущий режим", "command": "modes.prev", "words": "mode prev режим" }
+] }

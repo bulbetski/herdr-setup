@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+# setup-map: what is set up by hand on each machine, where it lives and whether it works.
+#
+# One JSON file per machine in ~/.config/herdr-app/mods/setup-map/machines/ (see mods/setup-map/example.json).
+# Each item has a check: a shell snippet run on that machine (this computer, or another through `hc exec --on`).
+# Its exit code is the state: 0 ok, 1 broken, 2 needs attention, 3 just a fact. The first output line is the
+# short status, the rest the details. The setup-map mod shows the same data; agents run this script.
+#
+#   setup-map                     machines and their items, with paths
+#   setup-map show <machine>      one machine in full
+#   setup-map check [machine...]  run the checks (--json for the mod)
+#   setup-map fix <machine> <id>  run an item's fix command
+#   setup-map dump                all definitions as JSON
+#   setup-map secret get|set|rm <machine> <account>   an account's password in the macOS Keychain
+#                                 (set reads it from --file <path>, which is deleted, or from stdin)
+#
+# Accounts (logins for panels, DNS, hosting) sit in the machine file under "accounts"; their passwords never go
+# into files: they are Keychain items with service "setup-map" and account "<machine>/<account id>".
+import json, os, shlex, subprocess, sys, threading
+
+HOME = os.path.expanduser("~")
+DIR = os.environ.get("SETUP_MAP_DIR") or os.path.join(
+    os.environ.get("HERDR_APP_HOME") or os.path.join(HOME, ".config", "herdr-app"), "mods", "setup-map", "machines")
+LEVELS = {0: "ok", 1: "bad", 2: "warn", 3: "info"}
+TIMEOUT = 25
+KEYCHAIN = "setup-map"
+
+
+def hc():
+    for p in (os.path.join(HOME, ".local", "bin", "hc"), "/usr/local/bin/hc"):
+        if os.access(p, os.X_OK):
+            return p
+    return "hc"
+
+
+def load():
+    out = []
+    if not os.path.isdir(DIR):
+        return out
+    for name in sorted(os.listdir(DIR)):
+        if not name.endswith(".json"):
+            continue
+        with open(os.path.join(DIR, name)) as f:
+            m = json.load(f)
+        m["id"] = name[:-5]
+        out.append(m)
+    out.sort(key=lambda m: (m.get("order", 99), m["id"]))
+    return out
+
+
+def find(machines, key):
+    for m in machines:
+        if key in (m["id"], m.get("machine"), m.get("title")):
+            return m
+    sys.exit("no machine %r; known: %s" % (key, ", ".join(m["id"] for m in machines)))
+
+
+def keychain_saved(key):
+    if sys.platform != "darwin":
+        return False
+    r = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN, "-a", key], capture_output=True)
+    return r.returncode == 0
+
+
+def secret(cmd, m, acc, path=None):
+    key = "%s/%s" % (m["id"], acc["id"])
+    if cmd == "get":
+        r = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN, "-a", key, "-w"], capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit("no password saved for %s" % key)
+        sys.stdout.write(r.stdout)
+        return 0
+    if cmd == "rm":
+        r = subprocess.run(["security", "delete-generic-password", "-s", KEYCHAIN, "-a", key], capture_output=True, text=True)
+        return r.returncode
+    if cmd == "set":
+        if path:
+            try:
+                with open(path) as f:
+                    pw = f.read()
+            finally:
+                if os.path.exists(path):
+                    os.remove(path)
+        else:
+            pw = sys.stdin.read()
+        pw = pw.rstrip("\n")
+        if not pw:
+            sys.exit("empty password")
+        q = lambda v: '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        line = "add-generic-password -U -s %s -a %s -l %s -w %s\n" % (q(KEYCHAIN), q(key), q("%s: %s" % (m.get("title", m["id"]), acc.get("name", acc["id"]))), q(pw))
+        # through stdin of `security -i`, so the password never shows in a process list
+        r = subprocess.run(["security", "-i"], input=line, capture_output=True, text=True)
+        if r.returncode != 0 or r.stderr.strip():
+            sys.exit((r.stderr or "security failed").strip())
+        return 0
+    sys.exit("secret get|set|rm <machine> <account>")
+
+
+def run_on(machine, script, timeout):
+    """Run a shell script on the machine (None = here). Returns (code, output)."""
+    if machine:
+        argv = [hc(), "exec", "-i", "--on", machine, "sh", "-s"]
+    else:
+        argv = ["sh", "-s"]
+    try:
+        r = subprocess.run(argv, input=script, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "timed out after %ss" % timeout
+    except OSError as e:
+        return 127, "", str(e)
+
+
+def batch(items):
+    """One script that runs every check in parallel and prints them delimited, in order."""
+    lines = ['d=$(mktemp -d)', 'T=""; command -v timeout >/dev/null && T="timeout %d"' % TIMEOUT]
+    for n, it in enumerate(items):
+        lines.append('( $T sh -c %s >"$d/%d" 2>&1 </dev/null; echo $? >"$d/%d.rc" ) &' % (shlex.quote(it["check"]), n, n))
+    lines.append("wait")
+    for n, it in enumerate(items):
+        lines.append('printf "\\036%%s %%s\\n" %s "$(cat "$d/%d.rc")"; cat "$d/%d"; echo' % (shlex.quote(it["id"]), n, n))
+    lines.append('rm -rf "$d"')
+    return "\n".join(lines) + "\n"
+
+
+def check_machine(m):
+    items = [it for it in m.get("items", []) if it.get("check")]
+    res = {}
+    if not items:
+        return res
+    code, out, err = run_on(m.get("machine"), batch(items), TIMEOUT + 20)
+    for chunk in out.split("\x1e")[1:]:
+        head, _, body = chunk.partition("\n")
+        iid, _, rc = head.rpartition(" ")
+        rc = int(rc) if rc.strip().lstrip("-").isdigit() else 1
+        text = body.strip("\n").splitlines()
+        level = LEVELS.get(rc, "bad")
+        if rc == 124:
+            text = ["check timed out"]
+        res[iid] = {"level": level, "text": text[0] if text else "", "detail": "\n".join(text[1:])}
+    for it in items:
+        if it["id"] not in res:
+            why = (err or out).strip().splitlines()
+            res[it["id"]] = {"level": "off", "text": "machine did not answer", "detail": why[-1] if why else "exit %s" % code}
+    return res
+
+
+def check(machines):
+    results = {}
+    threads = [threading.Thread(target=lambda m=m: results.__setitem__(m["id"], check_machine(m))) for m in machines]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return results
+
+
+MARK = {"ok": "ok  ", "bad": "BAD ", "warn": "WARN", "info": "    ", "off": "??  "}
+
+
+def print_machine(m, res=None, full=False):
+    where = m.get("machine") or "this computer"
+    print("\n# %s (%s)" % (m.get("title", m["id"]), where))
+    if m.get("about"):
+        print(m["about"])
+    group = None
+    for it in m.get("items", []):
+        if it.get("group") != group:
+            group = it.get("group")
+            print("\n## %s" % group)
+        r = (res or {}).get(it["id"])
+        state = "[%s] %s" % (MARK.get(r["level"], "?"), r["text"]) if r else ""
+        print("- %s (%s) %s" % (it["name"], it["id"], state))
+        if full and it.get("what"):
+            print("  " + it["what"])
+        for p in it.get("where", []):
+            print("    %s" % p)
+        if full and it.get("notes"):
+            print("  " + it["notes"].replace("\n", "\n  "))
+        if r and r.get("detail") and (full or r["level"] in ("bad", "warn")):
+            print("    > " + r["detail"].replace("\n", "\n    > "))
+
+
+def print_accounts(m):
+    accs = m.get("accounts") or []
+    if not accs:
+        return
+    print("\n## Аккаунты")
+    for a in accs:
+        saved = "пароль в Связке ключей" if keychain_saved("%s/%s" % (m["id"], a["id"])) else "пароль не сохранён"
+        print("- %s (%s): %s" % (a.get("name", a["id"]), a["id"], saved))
+        for k in ("url", "login", "email"):
+            if a.get(k):
+                print("    %s: %s" % (k, a[k]))
+        if a.get("notes"):
+            print("    " + a["notes"])
+
+
+def main(argv):
+    machines = load()
+    cmd = argv[0] if argv else "ls"
+    rest = [a for a in argv[1:] if not a.startswith("--")]
+    as_json = "--json" in argv
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__ or open(__file__).read().split("\nimport")[0])
+        return 0
+    if cmd == "dump":
+        for m in machines:
+            for a in m.get("accounts") or []:
+                a["saved"] = keychain_saved("%s/%s" % (m["id"], a["id"]))
+        json.dump(machines, sys.stdout, ensure_ascii=False)
+        return 0
+    if cmd == "ls":
+        for m in machines:
+            print_machine(m)
+        return 0
+    if cmd == "show":
+        m = find(machines, rest[0])
+        print_machine(m, full=True)
+        print_accounts(m)
+        return 0
+    if cmd == "secret":
+        if len(rest) < 3:
+            sys.exit("secret get|set|rm <machine> <account> [--file path]")
+        m = find(machines, rest[1])
+        acc = next((a for a in m.get("accounts") or [] if a["id"] == rest[2]), None)
+        if not acc:
+            sys.exit("%s has no account %r" % (m["id"], rest[2]))
+        path = argv[argv.index("--file") + 1] if "--file" in argv else None
+        return secret(rest[0], m, acc, path)
+    if cmd == "check":
+        chosen = [find(machines, k) for k in rest] or machines
+        res = check(chosen)
+        if as_json:
+            json.dump(res, sys.stdout, ensure_ascii=False)
+        else:
+            for m in chosen:
+                print_machine(m, res.get(m["id"]), full=False)
+        return 0
+    if cmd == "fix":
+        m = find(machines, rest[0])
+        it = next((i for i in m.get("items", []) if i["id"] == rest[1]), None)
+        if not it or not it.get("fix"):
+            sys.exit("%s has no item %r with a fix" % (m["id"], rest[1]))
+        code, out, err = run_on(m.get("machine"), it["fix"] + "\n", 120)
+        sys.stdout.write(out)
+        sys.stderr.write(err)
+        return code
+    sys.exit("unknown command %r (ls, show, check, fix, dump)" % cmd)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
