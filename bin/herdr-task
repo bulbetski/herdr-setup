@@ -3200,6 +3200,14 @@ def cmd_start(conf, a):
         key = slug(title)[:40].rstrip("-") or "task"
     elif not re.match(r"^[A-Za-z][\w-]*-\d+$", key):
         raise Fail("task key looks like PROJ-123, got %r" % key)
+    if not keyless and not a.yt:
+        # A key typed by hand or read from the title is written as the tracker writes it (abc-123 -> ABC-123).
+        try:
+            yns, yarg = youtrack(conf)
+            if yns["id"] == ns_name:
+                key = on_machine(on, "yt_issue", dict(yarg, key=key))["key"] or key
+        except Exception:
+            pass
     clones = on_machine(on, "repos", {"root": ns["repos"]})
     picked = []
     for r in [x.strip() for x in (a.repos or "").split(",") if x.strip()]:
