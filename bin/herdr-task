@@ -2776,14 +2776,20 @@ def stop_auto(stop, st, working):
     return "none", ""
 
 
-def flow_view(conf, ns, st):
+def flow_view(conf, ns, st, only=None):
     """Each stop of the task's way with its own status (detected, or the owner's mark while it still applies), the one
     next step (the first stop in order that isn't ok, passed by or not applicable), the steps each stop offers, and the
     history. A mark applies while the task's HEADs and the stop's detected status are what they were when it was set:
-    new commits, or GitLab's answer changing, put the stop back to what is detected."""
+    new commits, or GitLab's answer changing, put the stop back to what is detected. only: the repos the steps' prompts
+    speak of (the panel sends a step to some services of the task); the stops and their statuses stay the whole task's."""
     f, nf = flow_conf(conf, ns["id"])
     meta, repos = st["meta"], st["repos"]
     working = [n for n, x in repos.items() if x.get("work") and not x.get("missing")]
+    if only:
+        bad = [n for n in only if n not in working]
+        if bad:
+            raise Fail("--repos: у задачи нет работы в %s (есть: %s)" % (", ".join(bad), ", ".join(working) or "ничего"))
+    sel = [n for n in working if n in only] if only else working
     heads = dict((n, repos[n]["head"]) for n in working)
     skip = set(meta.get("flow_skip") or [])
     marks = meta.get("flow_marks") or {}
@@ -2798,12 +2804,12 @@ def flow_view(conf, ns, st):
     behind = dict((n, repos[n]["behind"]) for n in working if repos[n].get("behind"))
     mrs = st.get("mrs") or {}
     vals = {"dir": meta["dir"], "task": os.path.join(meta["dir"], "TASK.md"), "base": "/".join(bases), "branch": branch,
-            "repos": ", ".join(working or list(repos)), "name": label(meta), "key": meta.get("key") or "",
-            "paths": "; ".join("%s: %s" % (n, repos[n].get("wt", "")) for n in (working or list(repos))),
-            "behind": ", ".join("%s на %s от origin/%s" % (n, plural(k, "коммит", "коммита", "коммитов"), repos[n].get("base") or "main") for n, k in behind.items()),
+            "repos": ", ".join(sel or list(repos)), "name": label(meta), "key": meta.get("key") or "",
+            "paths": "; ".join("%s: %s" % (n, repos[n].get("wt", "")) for n in (sel or list(repos))),
+            "behind": ", ".join("%s на %s от origin/%s" % (n, plural(k, "коммит", "коммита", "коммитов"), repos[n].get("base") or "main") for n, k in behind.items() if n in sel),
             "requests": "есть" if st.get("has_requests") else "нет, его надо составить",
             "mrs": ", ".join("%s %s (%s, %s)" % (n, mrs[n]["id"], repos[n].get("project") or "", mrs[n].get("url") or "")
-                             for n in working if (mrs.get(n) or {}).get("id")) or "MR нет"}
+                             for n in sel if (mrs.get(n) or {}).get("id")) or "MR нет"}
     steps = dict((x["stop"], x) for x in nf.get("steps") or [])
 
     def step_of(stop, status, detail):
@@ -2967,7 +2973,8 @@ def cmd_flow(conf, a):
     word on one stop first (a history line, source manual). Every look records what changed (--no-record: none)."""
     m, ns = task_by(conf, a)
     st = on_machine(ns["on"], "flow_state", dict(flow_args(conf, ns, a.fetch, a.fresh), dir=m["dir"]))
-    view = flow_view(conf, ns, st)
+    only = [x.strip() for x in (a.repos or "").split(",") if x.strip()]
+    view = flow_view(conf, ns, st, only)
     sid = (a.mark or "").partition(":")[0] or a.reset or a.skip or a.unskip
     manual = None
     if sid:
@@ -2990,7 +2997,7 @@ def cmd_flow(conf, a):
         if a.skip:
             manual["skip"] = [sid]
             meta["flow_skip"] = [x for x in meta.get("flow_skip") or [] if x != sid] + [sid]
-        view = flow_view(conf, ns, st)
+        view = flow_view(conf, ns, st, only)
         s1 = stop_in(view, sid)
         note = (a.note or "").strip() or ("сброшено" if a.reset else "пропущена" if a.skip else "снова в пути" if a.unskip else "")
         manual["entries"].append({"at": int(time.time() * 1000), "stop": sid, "from": s0["status"], "to": s1["status"], "source": "manual", "note": note})
@@ -3016,6 +3023,14 @@ def cmd_stage(conf, a):
     working = view0["working"]
     if not working:
         raise Fail("у задачи нет коммитов: выкатывать нечего")
+    only = [x.strip() for x in (a.repos or "").split(",") if x.strip()]
+    if only:
+        bad = [n for n in only if n not in working]
+        if bad:
+            raise Fail("--repos: у задачи нет работы в %s (есть: %s)" % (", ".join(bad), ", ".join(working)))
+        working = [n for n in working if n in only]
+    if a.dry_run:
+        return {"dry_run": True, "ref": ref, "repos": working, "stop": sid}
     res = on_machine(ns["on"], "stage", {"dir": m["dir"], "ref": ref, "repos": working}, timeout=900)
     st = on_machine(ns["on"], "flow_state", dict(flow_args(conf, ns, fresh=True), dir=m["dir"]))
     view = flow_view(conf, ns, st)
@@ -4524,11 +4539,14 @@ def main():
     fl.add_argument("--note", help="with --mark (or --reset, --skip): why, for the history")
     fl.add_argument("--reset", help="take the owner's mark (and pass-by) off a stop")
     fl.add_argument("--no-record", action="store_true", help="don't write what changed into meta.json (flow_last, flow_history)")
+    fl.add_argument("--repos", help="the steps' prompts for these repos of the task only, comma-separated (the stops stay the whole task's)")
     sg = sub.add_parser("stage")
     sg.add_argument("key", nargs="?")
     sg.add_argument("--ns")
     sg.add_argument("--dir")
     sg.add_argument("--stop", help="the stop of the shared test branch (default release-stage)")
+    sg.add_argument("--repos", help="only these repos of the task, comma-separated (default: every repo with work)")
+    sg.add_argument("--dry-run", action="store_true", help="say what would go where, change nothing")
     ad = sub.add_parser("adopt")
     ad.add_argument("--space", required=True, help="the chat's space id (wb/sp… for another machine)")
     ad.add_argument("--terminal", help="which chat of the space (default: the first Claude or Codex one, active tab first)")
