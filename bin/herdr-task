@@ -259,7 +259,11 @@ def task_md(m):
     head = m["title"] if m.get("keyless") else "%s: %s" % (m["key"], m["title"])
     if m.get("kind") == "reply":
         return reply_md(m, head, task, link, yt, ctx)
-    if m.get("keyless"):
+    if m.get("keyless") and issue_of(m):
+        commits = ("- Ветки у задачи пока нет: перед первым коммитом создай в каждом репозитории задачи ветку `%s/<коротко-по-смыслу>` "
+                   "(kebab-case на английском, имя одно на все: `git switch -c <имя>`) и запиши его в `meta.json` в поле `branch`.\n"
+                   "- Коммить в каждом репозитории отдельно, сообщения начинай с `[%s]`." % (issue_of(m), issue_of(m)))
+    elif m.get("keyless"):
         commits = ("- Ветки у задачи пока нет: worktree стоят на `origin/<база>` без ветки. Перед первым коммитом придумай "
                    "короткое имя ветки на английском по смыслу задачи (kebab-case, например `fix-login-timeout`), создай её "
                    "в каждом репозитории задачи (`git switch -c <имя>`, имя одно на все) и запиши его в `meta.json` в поле "
@@ -2217,8 +2221,22 @@ def slug(s):
     return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", s)).strip("-")
 
 
+ISSUE = re.compile(r"\b([A-Z][A-Za-z0-9]*-\d+)\b")
+
+
+def issue_of(m):
+    """The task's issue key as the tracker writes it (ABC-123): its key, or for a task started by title alone the
+    first key in its title; "" when there is none. Prompts, commit and MR prefixes use it, never the folder name."""
+    if m.get("issue"):
+        return m["issue"]
+    if m.get("key") and not m.get("keyless"):
+        return m["key"]
+    x = ISSUE.search(m.get("title") or "")
+    return x.group(1) if x else ""
+
+
 def branch_for(key, title):
-    tail = slug(title)[:48].rstrip("-") or "task"
+    tail = slug(title.replace(key, " "))[:48].strip("-") or "task"
     return "%s/%s" % (key, tail)
 
 
@@ -2310,7 +2328,7 @@ def fill(text, values):
 
 def briefs(conf, meta, roles):
     p = conf["presets"][meta["preset"]]
-    values = {"key": meta["key"], "name": label(meta), "title": meta["title"], "dir": meta["dir"], "preset": meta["preset"]}
+    values = {"key": issue_of(meta) or meta["key"], "name": label(meta), "title": meta["title"], "dir": meta["dir"], "preset": meta["preset"]}
     with open(os.path.join(MOD, "roles", p["flow"])) as h:
         values["flow"] = fill(h.read().strip(), values)
     out = {}
@@ -2685,7 +2703,8 @@ def flow_view(conf, ns, st, only=None):
     behind = dict((n, repos[n]["behind"]) for n in working if repos[n].get("behind"))
     mrs = st.get("mrs") or {}
     vals = {"dir": meta["dir"], "task": os.path.join(meta["dir"], "TASK.md"), "base": "/".join(bases), "branch": branch,
-            "repos": ", ".join(sel or list(repos)), "name": label(meta), "key": meta.get("key") or "",
+            "repos": ", ".join(sel or list(repos)), "name": label(meta), "key": issue_of(meta) or meta.get("key") or "",
+            "prefix": "[%s] " % issue_of(meta) if issue_of(meta) else "",
             "paths": "; ".join("%s: %s" % (n, repos[n].get("wt", "")) for n in (sel or list(repos))),
             "behind": ", ".join("%s на %s от origin/%s" % (n, plural(k, "коммит", "коммита", "коммитов"), repos[n].get("base") or "main") for n, k in behind.items() if n in sel),
             "requests": "есть" if st.get("has_requests") else "нет, его надо составить",
@@ -3175,6 +3194,8 @@ def cmd_start(conf, a):
         raise Fail("a task needs a title (--title) or a YouTrack issue (--yt)")
     # No key: the task is named after its title (folder, `herdr-task open <name>`), its branch is made by the agent.
     keyless = not key
+    if keyless and ISSUE.search(title):
+        key, keyless = ISSUE.search(title).group(1), False  # «ABC-123 …» started by title: its issue key is its key
     if keyless:
         key = slug(title)[:40].rstrip("-") or "task"
     elif not re.match(r"^[A-Za-z][\w-]*-\d+$", key):
